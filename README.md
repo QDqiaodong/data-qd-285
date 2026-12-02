@@ -157,3 +157,73 @@ take and redeliver pages, acknowledge tokens, perform writes, and inject a real
 failure inside a write transaction, proving that an unsuccessful write leaves
 the primary records, hot cache and redeliverable pages intact after reopen.
 
+## Bounded prime slots and real-time prefix reads under a source budget
+
+`prime_prefix(slot, start, stop)` warms one committed view of a half-open rank
+window (at most 4,096 integer ranks wide) into one of eight durable slots. The
+view covers every rank of the window, including ranks that hold no row, so a
+slot can later prove both rows and emptiness. A window holds at most 512 rows,
+keys at most 256 UTF-8 bytes, one body at most 640 KiB and at most 2 MiB of
+bodies counted per row. Reusing a slot replaces its whole window atomically; on
+failure the previous slot is untouched, and slots survive reopening the store.
+Different slots may overlap; an overlapping rank is delivered only once.
+
+A successful `put` or `delete` removes prime coverage for the affected old and
+new ranks in every slot, inside the same transaction as the primary mutation,
+the legacy whole-window eviction and the scan constraints; every other rank of
+every slot stays valid. A same-rank body rewrite only loses that one rank, and
+a write that changes nothing keeps all coverage.
+
+`query_prefix(start, stop, *, limit, max_origin_rows, before_origin=None)`
+returns a `PrefixResult(rows, has_more, origin_rows)` with the first `limit`
+rows ordered by `(rank, key)`. Fully covered ranks are served without reading
+the primary records; uncovered ranks are probed from the source and every
+fetched row is billed, including rows used only to prove `has_more` and rows
+discarded after a concurrent retry. Proving that a segment holds no source row
+costs no row fee. When the budget cannot settle the whole result, the call
+raises `PrefixBudgetExceeded` (carrying the billed `origin_rows`) instead of
+returning a partial-looking answer; `PrefixBusy` is raised when concurrent
+commits keep invalidating the selected view. Prefix reads never prime a slot
+or warm the legacy window cache.
+
+```python
+from range_cache import PrefixBudgetExceeded, RangeStore
+
+store = RangeStore('source.sqlite3')
+store.put('a', 4, 'old-a')
+store.put('b', 6, 'bee')
+
+store.prime_prefix(0, 0, 10)          # -> 2 rows cached, gap ranks proven empty
+result = store.query_prefix(0, 20, limit=1, max_origin_rows=0)
+result.rows                           # (('a', 4, 'old-a'),)
+result.has_more                       # True, a later covered/proven row exists
+result.origin_rows                    # 0, the primary table was never read
+
+store.put('a', 11, 'new-a')           # ranks 4 and 11 lose prime coverage
+try:
+    store.query_prefix(0, 20, limit=1, max_origin_rows=0)
+except PrefixBudgetExceeded as exceeded:
+    exceeded.origin_rows              # 0: no source row was fetched
+    result = store.query_prefix(0, 20, limit=1, max_origin_rows=4)
+
+result.rows                           # (('b', 6, 'bee'),)
+result.has_more                       # True
+result.origin_rows                    # billed source rows for this call
+```
+
+`before_origin(start, stop)`, when given, is invoked once per selected view
+just before the first source probe of that view, with the half-open interval
+about to be probed. No read transaction or lock is held during the callback, so
+it may commit a write through another connection and wait for that commit; the
+prefix read then either keeps its still-valid committed view or reselects a
+fresh one. A callback exception propagates unchanged.
+
+```sh
+.venv/bin/python -B -m unittest -v test_prefix_reads
+```
+
+`prefix_worker.py` is the separate-process entry point used by those tests to
+commit a record move from inside a `before_origin` callback, proving that one
+concurrent write completes while the read stays consistent with a single
+committed view and bills only the rows it actually fetched.
+

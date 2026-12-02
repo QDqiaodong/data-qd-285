@@ -33,6 +33,16 @@ MAX_HISTORY_BYTES = 16 * 1024 * 1024
 MAX_SCANS = 2
 MAX_SCAN_ID_BYTES = 64
 MAX_PAGE_SIZE = 128
+
+PRIME_SLOTS = 8
+MAX_PRIME_WIDTH = 4096
+MAX_PRIME_ROWS = 512
+MAX_PRIME_TOTAL = 2 * 1024 * 1024
+MAX_PREFIX_LIMIT = 128
+MAX_ORIGIN_BUDGET = 256
+# A prefix read that keeps losing its committed view to concurrent writes
+# reselects a fresh view at most this many times before giving up.
+MAX_PREFIX_RESELECTS = 8
 _HEX_DIGITS = frozenset('0123456789abcdef')
 
 
@@ -40,6 +50,39 @@ _HEX_DIGITS = frozenset('0123456789abcdef')
 class Page:
     rows: tuple
     hit: bool
+
+
+@dataclass(frozen=True)
+class PrefixResult:
+    """The first ``limit`` rows of a prefix read plus budget accounting."""
+    rows: tuple
+    has_more: bool
+    origin_rows: int
+
+
+class PrefixBudgetExceeded(Exception):
+    """Raised when the source-row budget cannot settle a prefix result.
+
+    No partial prefix is returned. ``origin_rows`` reports the number of
+    primary rows already billed for this call.
+    """
+
+    def __init__(self, origin_rows):
+        super().__init__('prefix read needs more than the allowed %d source rows'
+                         % origin_rows)
+        self.origin_rows = origin_rows
+
+
+class PrefixBusy(Exception):
+    """Raised when concurrent commits keep invalidating the prefix view."""
+
+
+class _ReselectPrefix(Exception):
+    """Internal signal: a concurrent commit invalidated the prefix view."""
+
+    def __init__(self, spent):
+        super().__init__('prefix view changed; reselecting a committed view')
+        self.spent = spent
 
 
 @dataclass(frozen=True)
@@ -277,6 +320,23 @@ class RangeStore:
                    'body BLOB NOT NULL, size INTEGER NOT NULL)')
         db.execute('CREATE TABLE IF NOT EXISTS record_digests (key TEXT PRIMARY KEY, '
                    'digest TEXT NOT NULL, size INTEGER NOT NULL)')
+        # Bounded prefix warm-up. Each slot is one committed view of one
+        # window; prime_gaps records every rank of that window that held no
+        # row, so the slot proves emptiness as well as rows.
+        db.execute('CREATE TABLE IF NOT EXISTS prime_slots (slot INTEGER PRIMARY KEY, '
+                   'lo INTEGER NOT NULL, hi INTEGER NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS prime_rows (slot INTEGER NOT NULL, '
+                   'rank INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, '
+                   'PRIMARY KEY (slot, rank, key)) WITHOUT ROWID')
+        db.execute('CREATE INDEX IF NOT EXISTS prime_rows_rank ON prime_rows (rank)')
+        db.execute('CREATE TABLE IF NOT EXISTS prime_gaps (slot INTEGER NOT NULL, '
+                   'lo INTEGER NOT NULL, hi INTEGER NOT NULL, '
+                   'PRIMARY KEY (slot, lo, hi)) WITHOUT ROWID')
+        # Bumped inside every successful mutating transaction. Prefix reads
+        # compare it before and after a source probe to prove that all cached
+        # evidence, rows and has_more belong to one committed state.
+        db.execute("INSERT OR IGNORE INTO scan_meta(key,value) "
+                   "VALUES('prime_commit_seq',0)")
 
     @staticmethod
     def _body_info(value):
@@ -345,7 +405,10 @@ class RangeStore:
             self._gc_bodies(db)
             if self.fault is not None:
                 self.fault('before_commit')
-            return self._evict(db, old[0] if old is not None else rank, rank)
+            old_rank = old[0] if old is not None else rank
+            self._invalidate_primes(db, old_rank, rank)
+            self._bump_commit_seq(db)
+            return self._evict(db, old_rank, rank)
 
     def delete(self, key):
         with self._write() as db:
@@ -363,7 +426,258 @@ class RangeStore:
             self._gc_bodies(db)
             if self.fault is not None:
                 self.fault('before_commit')
+            self._invalidate_primes(db, old[0], old[0])
+            self._bump_commit_seq(db)
             return self._evict(db, old[0], old[0])
+
+    # ------------------------------------------------------------- prime slots
+
+    def prime_prefix(self, slot, start, stop):
+        """Warm one committed view of ``[start, stop)`` into ``slot``.
+
+        Returns the number of source rows cached. The view covers every rank
+        in the window, including ranks that currently hold no row. Reusing a
+        slot replaces its whole window atomically; on failure the previous
+        slot contents survive unchanged.
+        """
+        if not _is_int(slot) or not (0 <= slot < PRIME_SLOTS):
+            raise ValueError('slot must be an integer between 0 and %d' % (PRIME_SLOTS - 1))
+        if not (_is_int(start) and _is_int(stop)):
+            raise ValueError('window endpoints must be integers (booleans are not allowed)')
+        if not (INT64_MIN <= start < stop <= INT64_MAX):
+            raise ValueError('window endpoints must be signed 64-bit integers with start < stop')
+        if stop - start > MAX_PRIME_WIDTH:
+            raise ValueError('a prime window may span at most %d integer ranks'
+                             % MAX_PRIME_WIDTH)
+        with self._write() as db:
+            rows = db.execute(
+                'SELECT key,rank,value FROM records WHERE rank>=? AND rank<? '
+                'ORDER BY rank,key', (start, stop)).fetchall()
+            if len(rows) > MAX_PRIME_ROWS:
+                raise ValueError('a prime window may contain at most %d rows' % MAX_PRIME_ROWS)
+            total_body = 0
+            present_ranks = set()
+            for key, rank, value in rows:
+                key_bytes = len(key.encode('utf-8'))
+                if key_bytes > MAX_KEY_BYTES:
+                    raise ValueError('a primed key exceeds %d UTF-8 bytes' % MAX_KEY_BYTES)
+                body_size = len(value.encode('utf-8'))
+                if body_size > MAX_BODY_BYTES:
+                    raise ValueError('a primed body exceeds %d bytes' % MAX_BODY_BYTES)
+                total_body += body_size
+                if total_body > MAX_PRIME_TOTAL:
+                    raise ValueError('cumulative primed bodies exceed %d bytes' % MAX_PRIME_TOTAL)
+                present_ranks.add(rank)
+            # Full replacement of the slot inside this one transaction; any
+            # failure above raises before this point and leaves the old slot.
+            db.execute('DELETE FROM prime_rows WHERE slot=?', (slot,))
+            db.execute('DELETE FROM prime_gaps WHERE slot=?', (slot,))
+            db.execute('DELETE FROM prime_slots WHERE slot=?', (slot,))
+            db.execute('INSERT INTO prime_slots(slot,lo,hi) VALUES (?,?,?)',
+                       (slot, start, stop))
+            db.executemany('INSERT INTO prime_rows(slot,rank,key,value) VALUES (?,?,?,?)',
+                           [(slot, rank, key, value) for key, rank, value in rows])
+            # Ranks without a row become explicit empty-range proofs, stored
+            # as merged half-open segments.
+            gaps = []
+            gap_start = start
+            for rank in sorted(present_ranks):
+                if rank > gap_start:
+                    gaps.append((slot, gap_start, rank))
+                gap_start = rank + 1
+            if gap_start < stop:
+                gaps.append((slot, gap_start, stop))
+            db.executemany('INSERT INTO prime_gaps(slot,lo,hi) VALUES (?,?,?)', gaps)
+            return len(rows)
+
+    def query_prefix(self, start, stop, *, limit, max_origin_rows, before_origin=None):
+        """Read the first rows of ``[start, stop)`` under a source-row budget.
+
+        Fully primed ranks are served without touching the primary records.
+        Ranks that lost their coverage are probed from the source, and every
+        row fetched this way (including rows only used to prove ``has_more``
+        and rows later discarded on a concurrent retry) is billed against
+        ``max_origin_rows``. Raises :class:`PrefixBudgetExceeded` when the
+        budget cannot settle the whole result, or :class:`PrefixBusy` when
+        concurrent commits keep invalidating the chosen committed view.
+        """
+        if not (_is_int(start) and _is_int(stop)):
+            raise ValueError('range endpoints must be integers (booleans are not allowed)')
+        if not (INT64_MIN <= start < stop <= INT64_MAX):
+            raise ValueError('range requires increasing signed 64-bit integer endpoints')
+        if not _is_int(limit) or not (1 <= limit <= MAX_PREFIX_LIMIT):
+            raise ValueError('limit must be an integer between 1 and %d' % MAX_PREFIX_LIMIT)
+        if not _is_int(max_origin_rows) or not (0 <= max_origin_rows <= MAX_ORIGIN_BUDGET):
+            raise ValueError('max_origin_rows must be an integer between 0 and %d'
+                             % MAX_ORIGIN_BUDGET)
+        if before_origin is not None and not callable(before_origin):
+            raise ValueError('before_origin must be callable or None')
+
+        spent = 0
+        attempts = 0
+        while True:
+            attempts += 1
+            if attempts > MAX_PREFIX_RESELECTS + 1:
+                raise PrefixBusy()
+            view = self._load_prefix_view(start, stop)
+            try:
+                return self._run_prefix(view, limit, max_origin_rows, spent, before_origin)
+            except _ReselectPrefix as reselect:
+                # Another connection committed while this view was being
+                # probed; keep the rows already billed and start over from a
+                # fresh committed view.
+                spent = reselect.spent
+
+    def _load_prefix_view(self, start, stop):
+        """Load one committed view of the prime evidence inside the window."""
+        with closing(sqlite3.connect(self.path, timeout=10)) as db:
+            db.execute('BEGIN')
+            seq = db.execute(
+                "SELECT value FROM scan_meta WHERE key='prime_commit_seq'").fetchone()[0]
+            slot_rows = db.execute(
+                'SELECT DISTINCT rank,key,value FROM prime_rows WHERE rank>=? AND rank<? '
+                'ORDER BY rank,key', (start, stop)).fetchall()
+            gaps = db.execute(
+                'SELECT lo,hi FROM prime_gaps WHERE lo<? AND hi>? ORDER BY lo',
+                (stop, start)).fetchall()
+            db.commit()
+        row_map = {}
+        for rank, key, value in slot_rows:
+            row_map.setdefault(rank, []).append((key, rank, value))
+        # Merge every covered rank: explicit empty proofs plus ranks with rows.
+        covered = list(self._merge_intervals(gaps, start, stop))
+        covered.extend((rank, rank + 1) for rank in row_map)
+        covered.sort()
+        segments = []
+        cursor = start
+        for lo, hi in self._merge_intervals(covered, start, stop):
+            if lo > cursor:
+                segments.append({'kind': 'open', 'lo': cursor, 'hi': lo,
+                                 'rows': (), 'pos': 0})
+            cached_rows = tuple(row for rank in range(lo, hi)
+                                for row in row_map.get(rank, ()))
+            segments.append({'kind': 'cached', 'lo': lo, 'hi': hi,
+                             'rows': cached_rows, 'pos': 0})
+            cursor = hi
+        if cursor < stop:
+            segments.append({'kind': 'open', 'lo': cursor, 'hi': stop,
+                             'rows': (), 'pos': 0})
+        return {'seq': seq, 'segments': segments}
+
+    @staticmethod
+    def _merge_intervals(intervals, start, stop):
+        merged = []
+        for raw_lo, raw_hi in intervals:
+            lo = max(raw_lo, start)
+            hi = min(raw_hi, stop)
+            if lo >= hi:
+                continue
+            if merged and lo <= merged[-1][1]:
+                if hi > merged[-1][1]:
+                    merged[-1] = (merged[-1][0], hi)
+            else:
+                merged.append((lo, hi))
+        return merged
+
+    def _run_prefix(self, view, limit, budget, spent, before_origin):
+        # Remaining ordered segments; cached ones carry their confirmed rows
+        # and a position cursor, open ones are source gaps still to probe.
+        remaining = list(view['segments'])
+        rows = []
+        callback_done = False
+
+        def probe(lo, hi, cap):
+            """Fetch up to ``cap`` primary rows; return (rows, exhausted).
+
+            ``exhausted`` is True only when the probe fetched below the cap,
+            which proves the open interval holds no further rows. A full cap
+            leaves the segment open even when the budget is now spent.
+            """
+            nonlocal spent, callback_done
+            if cap <= 0:
+                raise PrefixBudgetExceeded(spent)
+            if not callback_done and before_origin is not None:
+                # No read transaction or lock is held here, so the callback
+                # may commit a write through another connection and wait on it.
+                before_origin(lo, hi)
+                callback_done = True
+            with closing(sqlite3.connect(self.path, timeout=10,
+                                         isolation_level=None)) as db:
+                # One read transaction makes the sequence check and the row
+                # fetch atomic: another connection cannot commit between them,
+                # so the rows always match the selected committed view.
+                db.execute('BEGIN')
+                current = db.execute(
+                    "SELECT value FROM scan_meta WHERE key='prime_commit_seq'").fetchone()[0]
+                if current != view['seq']:
+                    db.rollback()
+                    raise _ReselectPrefix(spent)
+                batch = db.execute(
+                    'SELECT key,rank,value FROM records WHERE rank>=? AND rank<? '
+                    'ORDER BY rank,key LIMIT ?', (lo, hi, cap)).fetchall()
+                db.commit()
+            spent += len(batch)
+            return batch, len(batch) < cap
+
+        # Phase 1: walk the ordered segments until `limit` rows are delivered.
+        while remaining and len(rows) < limit:
+            segment = remaining[0]
+            if segment['kind'] == 'cached':
+                cached_rows = segment['rows']
+                pos = segment['pos']
+                while pos < len(cached_rows) and len(rows) < limit:
+                    rows.append(cached_rows[pos])
+                    pos += 1
+                segment['pos'] = pos
+                if pos >= len(cached_rows):
+                    remaining.pop(0)
+                else:
+                    # Limit reached with confirmed rows still buffered here.
+                    break
+                continue
+            need = limit - len(rows)
+            # One extra row, when affordable, proves has_more in one probe.
+            cap = min(budget - spent, need + 1)
+            batch, exhausted = probe(segment['lo'], segment['hi'], cap)
+            take = min(need, len(batch))
+            rows.extend(batch[:take])
+            if len(rows) >= limit:
+                if len(batch) > take:
+                    # A confirmed row already sits beyond the delivered prefix.
+                    return PrefixResult(tuple(rows), True, spent)
+                if exhausted:
+                    # The probe returned every row the interval holds (a short
+                    # batch), so no further candidate can hide in it.
+                    remaining.pop(0)
+                # A full-cap batch with no extra witness leaves the segment
+                # open; phase 2 must spend another probe to settle has_more.
+                break
+            # Prefix not yet full: a non-truncated probe settled the segment.
+            if exhausted:
+                remaining.pop(0)
+            # A truncated probe that still did not fill the limit means the
+            # budget is spent; the retained segment makes phase 2 raise rather
+            # than returning a falsely complete answer.
+
+        # Phase 2: decide has_more over every candidate still in the window.
+        for segment in remaining:
+            if segment['kind'] == 'cached':
+                if segment['pos'] < len(segment['rows']):
+                    return PrefixResult(tuple(rows), True, spent)
+            else:
+                remaining_budget = budget - spent
+                if remaining_budget <= 0:
+                    # The budget is spent: this gap cannot be settled, so a
+                    # seemingly-complete answer must not be returned.
+                    raise PrefixBudgetExceeded(spent)
+                batch, _exhausted = probe(segment['lo'], segment['hi'],
+                                          remaining_budget)
+                if batch:
+                    # Any confirmed row behind the prefix proves has_more.
+                    return PrefixResult(tuple(rows), True, spent)
+                # An empty batch with budget still available proves the whole
+                # segment is empty at no row cost; continue to the next.
+        return PrefixResult(tuple(rows), False, spent)
 
     @staticmethod
     def _remaining_digests(db):
@@ -428,6 +742,37 @@ class RangeStore:
     def _evict(db, old, new):
         return db.execute('DELETE FROM cached WHERE (lo<=? AND hi>?) OR (lo<=? AND hi>?)',
                           (old, old, new, new)).rowcount
+
+    @staticmethod
+    def _invalidate_primes(db, old_rank, new_rank):
+        """Drop prime coverage for the ranks a committed write touched.
+
+        Both the old and the new rank lose their coverage in every slot:
+        affected slot windows shrink by deleting the matching gap segment and
+        any cached rows at those ranks, while all other ranks of every slot
+        remain valid. A same-rank rewrite (old_rank == new_rank) removes that
+        rank once.
+        """
+        ranks = (old_rank, new_rank) if old_rank != new_rank else (old_rank,)
+        for rank in ranks:
+            db.execute('DELETE FROM prime_rows WHERE rank=?', (rank,))
+            # Trim or split each gap segment covering the rank; every other
+            # segment, including adjacent ones, is left untouched.
+            for slot, lo, hi in db.execute(
+                    'SELECT slot,lo,hi FROM prime_gaps WHERE lo<=? AND hi>?',
+                    (rank, rank)).fetchall():
+                db.execute('DELETE FROM prime_gaps WHERE slot=? AND lo=? AND hi=?',
+                           (slot, lo, hi))
+                if lo < rank:
+                    db.execute('INSERT INTO prime_gaps(slot,lo,hi) VALUES (?,?,?)',
+                               (slot, lo, rank))
+                if rank + 1 < hi:
+                    db.execute('INSERT INTO prime_gaps(slot,lo,hi) VALUES (?,?,?)',
+                               (slot, rank + 1, hi))
+
+    @staticmethod
+    def _bump_commit_seq(db):
+        db.execute("UPDATE scan_meta SET value=value+1 WHERE key='prime_commit_seq'")
 
     # ------------------------------------------------------------------ scans
 
