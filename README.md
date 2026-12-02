@@ -83,3 +83,77 @@ The mirror tests use `mirror_worker.py` as a separate-process entry point for
 receiving a body and for injecting an exit inside the real `publish()` call
 (before or after its durable commit), proving crash recovery and idempotent
 retry from the actual API.
+
+## Resumable range-scan paging with a history quota
+
+Opening a store with `RangeStore(path, max_history_bytes=N)` enables durable,
+resumable range scans. `N` is an integer from `0` to `16 MiB`; the choice is
+saved in the source database, so a later reopen either omits the keyword (the
+saved quota is reused) or passes the identical value. Passing a different value
+raises `ValueError`, and a store that never configured paging keeps rejecting
+the scan entry points. At most two scans may be registered at once.
+
+`start_scan(scan_id, start, stop, *, page_size)` freezes one committed view of
+the half-open rank interval, ordered by `(rank, key)`. `scan_page` returns at
+most `page_size` rows as `(token, rows)`; one page at most is outstanding per
+scan and the same `(token, rows)` is redelivered, including from another
+process after reopening, until that token is acknowledged. `ack_scan` returns
+`True` when it advances, `False` when the most recently acknowledged token is
+re-sent, and raises `ValueError` for any other token. A scan must be closed
+with `close_scan` even after it is exhausted.
+
+Writes keep working while scans are open. Only bodies that some scan still
+depends on and that no current primary record carries spend the history quota;
+identical bytes needed by several keys or both scans count once. A write that
+would overflow the quota raises `ScanHistoryFull` (with `required_bytes` and
+`max_history_bytes`) and rolls back completely: primary records, the hot cache,
+scan cursors and the redeliverable page all stay as they were.
+
+```python
+from range_cache import RangeStore, ScanHistoryFull
+
+store = RangeStore('source.sqlite3', max_history_bytes=4096)
+store.put('a', 5, 'apple')
+store.put('b', 6, 'plum')
+
+store.start_scan('indexer', 0, 10, page_size=100)
+while True:
+    page = store.scan_page('indexer')
+    if page is None:          # the fixed view is fully consumed
+        break
+    token, rows = page        # redelivered verbatim until acknowledged
+    process(rows)             # application work, possibly in another process
+    store.ack_scan('indexer', token)   # durable cursor advance, returns True
+store.close_scan('indexer')   # frees the registration slot and dependencies
+
+# Re-sending the last acknowledged token is a safe no-op (returns False);
+# any other token raises ValueError. Reopening the same directory and calling
+# scan_page before ack redelivers the identical token and rows.
+
+try:
+    store.put('b', 20, 'new-body')
+except ScanHistoryFull as full:
+    full.required_bytes       # bytes the scan views would have to retain
+    full.max_history_bytes    # the configured quota; nothing was changed
+    retry_later()             # confirm some pages first, then retry the write
+```
+
+A scan view holds at most 4,096 rows, keys at most 256 UTF-8 bytes, one body at
+most 640 KiB and at most 16 MiB of bodies counted per distinct body; exceeding
+any limit raises `ValueError` without consuming a scan slot. The frozen view
+stores row metadata and body digests, not the bytes themselves: bodies are
+copied into the history store only when a committed write actually removes the
+last primary copy that a scan still needs, so opening two scans over a large
+live table adds negligible directory size. Paging scans do not use the
+fixed-view export slots, and `export_ranges` views never count against the
+history quota.
+
+```sh
+.venv/bin/python -B -m unittest -v test_scan_paging
+```
+
+`scan_worker.py` is the separate-process entry point used by those tests to
+take and redeliver pages, acknowledge tokens, perform writes, and inject a real
+failure inside a write transaction, proving that an unsuccessful write leaves
+the primary records, hot cache and redeliverable pages intact after reopen.
+

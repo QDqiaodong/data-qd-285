@@ -1,12 +1,15 @@
 """Cache SQLite range query results and invalidate by old and new membership.
 
-Also provides fixed-view range exports (:meth:`RangeStore.export_ranges`) and
+Also provides fixed-view range exports (:meth:`RangeStore.export_ranges`),
 offline edge mirrors (:class:`RangeMirror`) that stay readable while a new
-manifest is being filled and switched in atomically.
+manifest is being filled and switched in atomically, and durable resumable
+range-scan paging (:meth:`RangeStore.start_scan` and friends) whose fixed
+views survive source writes inside a bounded retained-body quota.
 """
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import sqlite3
 import tempfile
@@ -25,6 +28,11 @@ MAX_EXPORT_TOTAL = 16 * 1024 * 1024
 
 MIN_QUOTA = 1024 * 1024
 MAX_QUOTA = 32 * 1024 * 1024
+
+MAX_HISTORY_BYTES = 16 * 1024 * 1024
+MAX_SCANS = 2
+MAX_SCAN_ID_BYTES = 64
+MAX_PAGE_SIZE = 128
 _HEX_DIGITS = frozenset('0123456789abcdef')
 
 
@@ -48,6 +56,20 @@ class MirrorCapacityError(Exception):
 
 class OutsideCoverage(Exception):
     """Raised when a mirror query is not fully inside the active coverage."""
+
+
+class ScanHistoryFull(Exception):
+    """Raised when a source write would overflow the retained scan-body quota.
+
+    No primary record, cache entry or scan state is changed when this is
+    raised: the whole write transaction is rolled back.
+    """
+
+    def __init__(self, required_bytes, max_history_bytes):
+        super().__init__('need %d retained body bytes but history quota is %d'
+                         % (required_bytes, max_history_bytes))
+        self.required_bytes = required_bytes
+        self.max_history_bytes = max_history_bytes
 
 
 def _is_int(value):
@@ -197,20 +219,92 @@ class RangeExport:
 
 
 class RangeStore:
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, path, *, max_history_bytes=None):
+        # None doubles as "argument omitted" because booleans are rejected
+        # explicitly below and None is not a legal quota value.
+        self.path = os.fspath(path)
+        if max_history_bytes is not None:
+            if not _is_int(max_history_bytes) or \
+                    not (0 <= max_history_bytes <= MAX_HISTORY_BYTES):
+                raise ValueError('max_history_bytes must be an integer between 0 and %d bytes'
+                                 % MAX_HISTORY_BYTES)
+        # Test seam: when set, called with a stage name from inside a write
+        # transaction, after the primary mutation but before its commit.
+        self.fault = None
         with self._write() as db:
-            db.execute('CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY, '
-                       'rank INTEGER NOT NULL, value TEXT NOT NULL)')
-            db.execute('CREATE INDEX IF NOT EXISTS ordered_records ON records (rank, key)')
-            db.execute('CREATE TABLE IF NOT EXISTS cached (lo INTEGER NOT NULL, hi INTEGER NOT NULL, '
-                       'result TEXT NOT NULL, PRIMARY KEY (lo, hi))')
+            self._create_schema(db)
+            stored = db.execute(
+                "SELECT value FROM scan_meta WHERE key='max_history_bytes'").fetchone()
+            if stored is None:
+                if max_history_bytes is not None:
+                    db.execute("INSERT INTO scan_meta(key,value) VALUES('max_history_bytes',?)",
+                               (max_history_bytes,))
+                    db.execute("INSERT INTO scan_meta(key,value) VALUES('next_view_seq',0)")
+                self._quota = max_history_bytes
+            else:
+                configured = stored[0]
+                if max_history_bytes is not None and max_history_bytes != configured:
+                    raise ValueError(
+                        'max_history_bytes must match the %d bytes configured when paging '
+                        'was enabled on this store' % configured)
+                self._quota = configured
 
     @contextmanager
     def _write(self):
-        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
             db.execute('BEGIN IMMEDIATE')
             yield db
+
+    @staticmethod
+    def _create_schema(db):
+        db.execute('CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY, '
+                   'rank INTEGER NOT NULL, value TEXT NOT NULL)')
+        db.execute('CREATE INDEX IF NOT EXISTS ordered_records ON records (rank, key)')
+        db.execute('CREATE TABLE IF NOT EXISTS cached (lo INTEGER NOT NULL, hi INTEGER NOT NULL, '
+                   'result TEXT NOT NULL, PRIMARY KEY (lo, hi))')
+        db.execute('CREATE TABLE IF NOT EXISTS scan_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS scans (scan_id TEXT PRIMARY KEY, '
+                   'start INTEGER NOT NULL, stop INTEGER NOT NULL, page_size INTEGER NOT NULL, '
+                   'view_seq INTEGER NOT NULL, pos_idx INTEGER NOT NULL, '
+                   'pending_token TEXT, last_token TEXT)')
+        db.execute('CREATE TABLE IF NOT EXISTS scan_views (view_seq INTEGER NOT NULL, '
+                   'row_idx INTEGER NOT NULL, rank INTEGER NOT NULL, key TEXT NOT NULL, '
+                   'digest TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (view_seq, row_idx))')
+        db.execute('CREATE TABLE IF NOT EXISTS scan_page_rows (view_seq INTEGER NOT NULL, '
+                   'row_idx INTEGER NOT NULL, token TEXT NOT NULL, '
+                   'PRIMARY KEY (view_seq, row_idx))')
+        db.execute('CREATE TABLE IF NOT EXISTS scan_bodies (digest TEXT PRIMARY KEY, '
+                   'body BLOB NOT NULL, size INTEGER NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS record_digests (key TEXT PRIMARY KEY, '
+                   'digest TEXT NOT NULL, size INTEGER NOT NULL)')
+
+    @staticmethod
+    def _body_info(value):
+        body = value.encode('utf-8')
+        return hashlib.sha256(body).hexdigest(), len(body)
+
+    def _require_paging(self):
+        if self._quota is None:
+            raise ValueError('paging scans are not enabled on this store; pass max_history_bytes '
+                             'when opening it for the first time')
+
+    @staticmethod
+    def _validate_scan_id(scan_id):
+        if not isinstance(scan_id, str) or \
+                not (1 <= len(scan_id.encode('utf-8')) <= MAX_SCAN_ID_BYTES):
+            raise ValueError('scan_id must be text of 1 to %d UTF-8 bytes' % MAX_SCAN_ID_BYTES)
+
+    @staticmethod
+    def _backfill_digests(db):
+        # Stores created before paging was enabled have no digest side table.
+        # Normal writes keep it current, so this only fills the one-time gap.
+        missing_keys = db.execute(
+            'SELECT r.key, r.value FROM records r WHERE r.key NOT IN '
+            '(SELECT key FROM record_digests)').fetchall()
+        for key, value in missing_keys:
+            body = value.encode('utf-8')
+            db.execute('INSERT OR IGNORE INTO record_digests(key,digest,size) VALUES (?,?,?)',
+                       (key, hashlib.sha256(body).hexdigest(), len(body)))
 
     def query(self, start, stop):
         if type(start) is not int or type(stop) is not int or start >= stop:
@@ -227,12 +321,30 @@ class RangeStore:
     def put(self, key, rank, value):
         if not isinstance(key, str) or not key or type(rank) is not int or not isinstance(value, str):
             raise ValueError('required: text key, integer rank, text value')
+        digest, size = self._body_info(value)
         with self._write() as db:
             old = db.execute('SELECT rank,value FROM records WHERE key=?', (key,)).fetchone()
             if old == (rank, value):
                 return 0
+            missing = {}
+            if self._quota is not None:
+                required, missing = self._history_required(
+                    db, frozenset((digest,)), except_key=key)
+                if required > self._quota:
+                    raise ScanHistoryFull(required, self._quota)
+            # Retain bytes the scan views still need while the old primary row
+            # is visible; the same transaction applies the mutation afterwards.
+            self._archive_bodies(db, missing)
             db.execute('INSERT INTO records VALUES (?,?,?) ON CONFLICT(key) DO UPDATE '
                        'SET rank=excluded.rank,value=excluded.value', (key, rank, value))
+            db.execute('INSERT INTO record_digests(key,digest,size) VALUES (?,?,?) '
+                       'ON CONFLICT(key) DO UPDATE SET digest=excluded.digest,size=excluded.size',
+                       (key, digest, size))
+            # A body that has returned to a primary record no longer spends
+            # history quota; drop its archived copy inside this transaction.
+            self._gc_bodies(db)
+            if self.fault is not None:
+                self.fault('before_commit')
             return self._evict(db, old[0] if old is not None else rank, rank)
 
     def delete(self, key):
@@ -240,13 +352,236 @@ class RangeStore:
             old = db.execute('SELECT rank FROM records WHERE key=?', (key,)).fetchone()
             if old is None:
                 return 0
+            missing = {}
+            if self._quota is not None:
+                required, missing = self._history_required(db, frozenset(), except_key=key)
+                if required > self._quota:
+                    raise ScanHistoryFull(required, self._quota)
+            self._archive_bodies(db, missing)
             db.execute('DELETE FROM records WHERE key=?', (key,))
+            db.execute('DELETE FROM record_digests WHERE key=?', (key,))
+            self._gc_bodies(db)
+            if self.fault is not None:
+                self.fault('before_commit')
             return self._evict(db, old[0], old[0])
+
+    @staticmethod
+    def _remaining_digests(db):
+        """Distinct bodies still needed by any scan.
+
+        Dependencies are every view row at or past the cursor: not-yet-
+        delivered rows plus the delivered-but-unacknowledged pending page
+        (whose row indices still sit at the cursor).
+        """
+        return dict(db.execute(
+            'SELECT DISTINCT v.digest, v.size FROM scan_views v '
+            'JOIN scans s ON s.view_seq = v.view_seq WHERE v.row_idx >= s.pos_idx').fetchall())
+
+    def _history_required(self, db, live_after_digests, except_key):
+        """Bytes the write would have to retain, and the digests not yet stored.
+
+        History quota covers only bodies the scans still need that no primary
+        record carries after the write. ``live_after_digests`` are digests the
+        write keeps or installs; every other surviving primary record (all
+        keys except the one being written) keeps matching bodies for free.
+        """
+        remaining = self._remaining_digests(db)
+        if not remaining:
+            return 0, {}
+        live = set(live_after_digests)
+        live.update(row[0] for row in db.execute(
+            'SELECT digest FROM record_digests WHERE key<>?', (except_key,)))
+        history = {digest: size for digest, size in remaining.items()
+                   if digest not in live}
+        stored = {row[0] for row in db.execute('SELECT digest FROM scan_bodies')}
+        missing = {digest: size for digest, size in history.items()
+                   if digest not in stored}
+        return sum(history.values()), missing
+
+    @staticmethod
+    def _archive_bodies(db, missing):
+        # Copy the exact bytes out of the primary table while this write
+        # transaction still sees the pre-commit records. Shared bodies are
+        # inserted once and reused by every scan that needs them.
+        for digest, size in missing.items():
+            row = db.execute(
+                'SELECT r.value FROM records r JOIN record_digests d ON d.key = r.key '
+                'WHERE d.digest = ? LIMIT 1', (digest,)).fetchone()
+            if row is None:
+                if db.execute('SELECT 1 FROM scan_bodies WHERE digest=?', (digest,)).fetchone() is None:
+                    raise RuntimeError('retained scan body %s is no longer available' % digest)
+                continue
+            body = row[0].encode('utf-8')
+            db.execute('INSERT OR IGNORE INTO scan_bodies(digest,body,size) VALUES (?,?,?)',
+                       (digest, body, size))
+
+    @staticmethod
+    def _gc_bodies(db):
+        # Release history bytes that no scan depends on, and bytes that a
+        # primary record carries again (they no longer spend history quota).
+        db.execute('DELETE FROM scan_bodies WHERE digest NOT IN ('
+                   'SELECT v.digest FROM scan_views v JOIN scans s ON s.view_seq = v.view_seq '
+                   'WHERE v.row_idx >= s.pos_idx) OR digest IN '
+                   '(SELECT digest FROM record_digests)')
 
     @staticmethod
     def _evict(db, old, new):
         return db.execute('DELETE FROM cached WHERE (lo<=? AND hi>?) OR (lo<=? AND hi>?)',
                           (old, old, new, new)).rowcount
+
+    # ------------------------------------------------------------------ scans
+
+    def start_scan(self, scan_id, start, stop, *, page_size):
+        self._require_paging()
+        self._validate_scan_id(scan_id)
+        if not (_is_int(start) and _is_int(stop)) or \
+                not (INT64_MIN <= start < stop <= INT64_MAX):
+            raise ValueError('scan endpoints must be increasing signed 64-bit integers')
+        if not _is_int(page_size) or not (1 <= page_size <= MAX_PAGE_SIZE):
+            raise ValueError('page_size must be an integer between 1 and %d' % MAX_PAGE_SIZE)
+        with self._write() as db:
+            existing = db.execute(
+                'SELECT start,stop,page_size FROM scans WHERE scan_id=?', (scan_id,)).fetchone()
+            if existing is not None:
+                # Re-registering with the same parameters is idempotent and
+                # never moves the cursor; conflicting ones are refused.
+                if existing != (start, stop, page_size):
+                    raise ValueError('scan_id is already registered with different parameters')
+                return None
+            if db.execute('SELECT COUNT(*) FROM scans').fetchone()[0] >= MAX_SCANS:
+                raise ValueError('at most %d scans may be registered at once' % MAX_SCANS)
+            self._backfill_digests(db)
+            # The frozen view stores only (rank, key, body digest, size); the
+            # bytes stay in primary records until a write actually removes them.
+            rows = db.execute(
+                'SELECT r.key, r.rank, d.digest, d.size FROM records r '
+                'JOIN record_digests d ON d.key = r.key '
+                'WHERE r.rank >= ? AND r.rank < ? ORDER BY r.rank, r.key',
+                (start, stop)).fetchall()
+            if len(rows) > MAX_EXPORT_ROWS:
+                raise ValueError('a scan view may contain at most %d rows' % MAX_EXPORT_ROWS)
+            cumulative = 0
+            seen_bodies = set()
+            for key, rank, digest, size in rows:
+                if len(key.encode('utf-8')) > MAX_KEY_BYTES:
+                    raise ValueError('scan key exceeds %d UTF-8 bytes' % MAX_KEY_BYTES)
+                if size > MAX_BODY_BYTES:
+                    raise ValueError('a single scan body exceeds %d bytes' % MAX_BODY_BYTES)
+                if digest not in seen_bodies:
+                    seen_bodies.add(digest)
+                    cumulative += size
+                    if cumulative > MAX_EXPORT_TOTAL:
+                        raise ValueError('cumulative scan bodies exceed %d bytes' % MAX_EXPORT_TOTAL)
+            view_seq = db.execute(
+                "SELECT value FROM scan_meta WHERE key='next_view_seq'").fetchone()[0] + 1
+            db.execute("UPDATE scan_meta SET value=? WHERE key='next_view_seq'", (view_seq,))
+            db.executemany(
+                'INSERT INTO scan_views(view_seq,row_idx,rank,key,digest,size) VALUES (?,?,?,?,?,?)',
+                [(view_seq, idx, rank, key, digest, size)
+                 for idx, (key, rank, digest, size) in enumerate(rows)])
+            db.execute('INSERT INTO scans(scan_id,start,stop,page_size,view_seq,pos_idx,'
+                       'pending_token,last_token) VALUES (?,?,?,?,?,0,NULL,NULL)',
+                       (scan_id, start, stop, page_size, view_seq))
+        return None
+
+    def scan_page(self, scan_id):
+        self._require_paging()
+        self._validate_scan_id(scan_id)
+        with self._write() as db:
+            scan = db.execute(
+                'SELECT view_seq,page_size,pos_idx,pending_token FROM scans WHERE scan_id=?',
+                (scan_id,)).fetchone()
+            if scan is None:
+                raise ValueError('unknown scan_id: %r' % scan_id)
+            view_seq, page_size, pos_idx, pending_token = scan
+            if pending_token is not None:
+                # The unacknowledged page is redelivered byte-for-byte, even
+                # from another process after reopening the store.
+                return pending_token, self._load_pending(db, view_seq, pending_token)
+            total = db.execute('SELECT COUNT(*) FROM scan_views WHERE view_seq=?',
+                               (view_seq,)).fetchone()[0]
+            if pos_idx >= total:
+                return None
+            token = secrets.token_urlsafe(18)
+            batch = db.execute(
+                'SELECT row_idx,rank,key,digest FROM scan_views WHERE view_seq=? '
+                'AND row_idx>=? ORDER BY row_idx LIMIT ?',
+                (view_seq, pos_idx, page_size)).fetchall()
+            db.executemany(
+                'INSERT INTO scan_page_rows(view_seq,row_idx,token) VALUES (?,?,?)',
+                [(view_seq, row_idx, token) for row_idx, _rank, _key, _digest in batch])
+            db.execute('UPDATE scans SET pending_token=? WHERE scan_id=?', (token, scan_id))
+            return token, self._assemble_rows(db, batch)
+
+    def ack_scan(self, scan_id, token):
+        self._require_paging()
+        self._validate_scan_id(scan_id)
+        if not isinstance(token, str) or not token:
+            raise ValueError('token must be a non-empty string')
+        with self._write() as db:
+            scan = db.execute(
+                'SELECT view_seq,pending_token,last_token FROM scans WHERE scan_id=?',
+                (scan_id,)).fetchone()
+            if scan is None:
+                raise ValueError('unknown scan_id: %r' % scan_id)
+            view_seq, pending_token, last_token = scan
+            if token == pending_token:
+                count = db.execute(
+                    'SELECT COUNT(*) FROM scan_page_rows WHERE view_seq=? AND token=?',
+                    (view_seq, token)).fetchone()[0]
+                db.execute('DELETE FROM scan_page_rows WHERE view_seq=?', (view_seq,))
+                db.execute('UPDATE scans SET pos_idx=pos_idx+?, pending_token=NULL, '
+                           'last_token=? WHERE scan_id=?', (count, token, scan_id))
+                self._gc_bodies(db)
+                return True
+            if token == last_token:
+                # Re-sending the most recently acknowledged token never moves
+                # the cursor, even after the next page has been delivered.
+                return False
+            raise ValueError('token does not match a pending or last-acknowledged page')
+
+    def close_scan(self, scan_id):
+        self._require_paging()
+        self._validate_scan_id(scan_id)
+        with self._write() as db:
+            scan = db.execute('SELECT view_seq FROM scans WHERE scan_id=?', (scan_id,)).fetchone()
+            if scan is None:
+                raise ValueError('unknown scan_id: %r' % scan_id)
+            view_seq = scan[0]
+            db.execute('DELETE FROM scan_page_rows WHERE view_seq=?', (view_seq,))
+            db.execute('DELETE FROM scan_views WHERE view_seq=?', (view_seq,))
+            db.execute('DELETE FROM scans WHERE scan_id=?', (scan_id,))
+            self._gc_bodies(db)
+        return None
+
+    def _load_pending(self, db, view_seq, token):
+        batch = db.execute(
+            'SELECT v.row_idx,v.rank,v.key,v.digest FROM scan_page_rows p '
+            'JOIN scan_views v ON v.view_seq=p.view_seq AND v.row_idx=p.row_idx '
+            'WHERE p.view_seq=? AND p.token=? ORDER BY v.row_idx',
+            (view_seq, token)).fetchall()
+        return self._assemble_rows(db, batch)
+
+    def _assemble_rows(self, db, batch):
+        rows = []
+        for _row_idx, rank, key, digest in batch:
+            live = db.execute('SELECT value FROM records WHERE key=?', (key,)).fetchone()
+            if live is not None and hashlib.sha256(
+                    live[0].encode('utf-8')).hexdigest() == digest:
+                value = live[0]
+            else:
+                # The same bytes may still live under another primary key; the
+                # write that removed the last copy archived them otherwise.
+                any_live = db.execute(
+                    'SELECT r.value FROM records r JOIN record_digests d ON d.key = r.key '
+                    'WHERE d.digest = ? LIMIT 1', (digest,)).fetchone()
+                if any_live is not None:
+                    value = any_live[0]
+                else:
+                    value = db.execute('SELECT body FROM scan_bodies WHERE digest=?',
+                                       (digest,)).fetchone()[0].decode('utf-8')
+            rows.append((key, rank, value))
+        return tuple(rows)
 
     def export_ranges(self, windows):
         """Export a fixed committed view of the given rank windows.
