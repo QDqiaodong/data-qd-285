@@ -7,7 +7,8 @@ range-scan paging (:meth:`RangeStore.start_scan` and friends) whose fixed
 views survive source writes inside a bounded retained-body quota, and a
 single-host write-ownership handoff (:class:`RangeHandoff`) that moves a live
 :class:`RangeStore` from one SQLite file to another without losing confirmed
-writes.
+writes, plus checked-range previews whose revision batches commit atomically
+(:meth:`RangeStore.preview_patch` and :meth:`RangeStore.apply_patch`).
 """
 import hashlib
 import json
@@ -43,6 +44,13 @@ MAX_PRIME_ROWS = 512
 MAX_PRIME_TOTAL = 2 * 1024 * 1024
 MAX_PREFIX_LIMIT = 128
 MAX_ORIGIN_BUDGET = 256
+
+# Checked-patch preview and application limits.
+MAX_PATCH_ROWS = 1024
+MAX_PATCH_TOTAL = 8 * 1024 * 1024
+MAX_PATCH_EDITS = 16
+MAX_PATCH_EDIT_TOTAL = 4 * 1024 * 1024
+MAX_PATCH_TICKETS = 2
 # A prefix read that keeps losing its committed view to concurrent writes
 # reselects a fresh view at most this many times before giving up.
 MAX_PREFIX_RESELECTS = 8
@@ -83,6 +91,30 @@ class PrefixResult:
     rows: tuple
     has_more: bool
     origin_rows: int
+
+
+@dataclass(frozen=True)
+class PatchPreview:
+    """One checked view of a half-open rank interval.
+
+    ``token`` identifies the ticket that keeps this view usable for one
+    :meth:`RangeStore.apply_patch`; ``rows`` are the complete ``(key, rank,
+    value)`` tuples of one committed view ordered by ``(rank, key)``.
+    """
+    token: str
+    rows: tuple
+
+
+class PatchBusy(Exception):
+    """Raised when a patch ticket cannot be issued for the checked range."""
+
+
+class PatchConflict(Exception):
+    """Raised when concurrent writes invalidated the ticket's checked range."""
+
+
+class PatchReserved(Exception):
+    """Raised when a competing write is refused to keep a ticket valid."""
 
 
 @dataclass(frozen=True)
@@ -465,6 +497,19 @@ class RangeStore:
         db.execute('CREATE TABLE IF NOT EXISTS handoff_pending (op TEXT NOT NULL, key TEXT NOT NULL, '
                    'rank INTEGER, value TEXT, digest TEXT, size INTEGER, '
                    'PRIMARY KEY (op, key)) WITHOUT ROWID')
+        # Checked revisions. A ticket pins one half-open rank interval and one
+        # committed view of it; a competing primary write that changes a row
+        # whose old or new rank falls inside that interval marks it invalid in
+        # the same transaction as the mutation, or is refused outright while
+        # the ticket is still valid. Applied tickets stay as completed records
+        # so an identical resend confirms the original commit.
+        db.execute('CREATE TABLE IF NOT EXISTS patch_tickets (token TEXT PRIMARY KEY, '
+                   'lo INTEGER NOT NULL, hi INTEGER NOT NULL, state TEXT NOT NULL, '
+                   'evicted INTEGER)')
+        db.execute('CREATE INDEX IF NOT EXISTS patch_tickets_lo ON patch_tickets (lo)')
+        db.execute('CREATE TABLE IF NOT EXISTS patch_edit_ops (token TEXT NOT NULL, '
+                   'op TEXT NOT NULL, key TEXT NOT NULL, rank INTEGER, value TEXT, '
+                   'PRIMARY KEY (token, key)) WITHOUT ROWID')
 
     @staticmethod
     def _body_info(value):
@@ -481,6 +526,324 @@ class RangeStore:
         if not isinstance(scan_id, str) or \
                 not (1 <= len(scan_id.encode('utf-8')) <= MAX_SCAN_ID_BYTES):
             raise ValueError('scan_id must be text of 1 to %d UTF-8 bytes' % MAX_SCAN_ID_BYTES)
+
+    # ---------------------------------------------------------- patch tickets
+
+    @staticmethod
+    def _validate_patch_range(start, stop):
+        if not (_is_int(start) and _is_int(stop)):
+            raise ValueError('range endpoints must be integers (booleans are not allowed)')
+        if not (INT64_MIN <= start < stop <= INT64_MAX):
+            raise ValueError('range requires increasing signed 64-bit integer endpoints')
+
+    @staticmethod
+    def _validate_key_value(key, value, value_limit):
+        if not isinstance(key, str) or not key:
+            raise ValueError('key must be non-empty text')
+        if len(key.encode('utf-8')) > MAX_KEY_BYTES:
+            raise ValueError('key exceeds %d UTF-8 bytes' % MAX_KEY_BYTES)
+        if not isinstance(value, str):
+            raise ValueError('value must be text')
+        if len(value.encode('utf-8')) > value_limit:
+            raise ValueError('body exceeds %d bytes' % value_limit)
+        return len(value.encode('utf-8'))
+
+    @staticmethod
+    def _ticket_row(db, token):
+        if not isinstance(token, str) or not token:
+            raise ValueError('token must be a non-empty string')
+        return db.execute(
+            'SELECT lo,hi,state FROM patch_tickets WHERE token=?', (token,)).fetchone()
+
+    @staticmethod
+    def _parse_patch_edits(edits, lo, hi, total_limit):
+        """Validate the edit list and every edit's key and target rank."""
+        if not isinstance(edits, (tuple, list)) or not (1 <= len(edits) <= MAX_PATCH_EDITS):
+            raise ValueError('edits must be a list or tuple of 1 to %d entries'
+                             % MAX_PATCH_EDITS)
+        ops = []
+        seen = set()
+        total = 0
+        for edit in edits:
+            if not isinstance(edit, (tuple, list)) or not edit:
+                raise ValueError('each edit must be a tuple')
+            op = edit[0]
+            if op == 'put':
+                if len(edit) != 4:
+                    raise ValueError('a put edit must be (put, key, rank, value)')
+                _op, key, rank, value = edit
+                if not _is_int(rank) or not (lo <= rank < hi):
+                    raise ValueError('put rank must be an integer inside the checked range')
+                total += RangeStore._validate_key_value(key, value, MAX_BODY_BYTES)
+                if total > total_limit:
+                    raise ValueError('cumulative put bodies exceed %d bytes' % total_limit)
+                ops.append(('put', key, rank, value))
+            elif op == 'delete':
+                if len(edit) != 2:
+                    raise ValueError('a delete edit must be (delete, key)')
+                key = edit[1]
+                RangeStore._validate_key_value(key, '', MAX_BODY_BYTES)
+                ops.append(('delete', key, None, None))
+            else:
+                raise ValueError("edit operation must be 'put' or 'delete'")
+            if key in seen:
+                raise ValueError('each edited key must be unique')
+            seen.add(key)
+        return ops
+
+    @staticmethod
+    def _check_patch_state(db, token, ops):
+        """Identify the ticket and its conflict state before any range check.
+
+        Returns either ``('replay', evicted)`` for a completed resend or
+        ``('live', lo, hi)`` for a valid, unapplied ticket. A ticket invalidated
+        by a competing write raises :class:`PatchConflict`.
+        """
+        row = RangeStore._ticket_row(db, token)
+        if row is None:
+            raise ValueError('unknown patch token')
+        lo, hi, state = row
+        if state == 'completed':
+            stored = db.execute(
+                'SELECT op,key,rank,value FROM patch_edit_ops WHERE token=?', (token,)).fetchall()
+            current = {(op, key, rank, value) for op, key, rank, value in stored}
+            requested = {(op, key, rank, value) for op, key, rank, value in ops}
+            if current != requested:
+                raise ValueError('this token was already applied with different edits')
+            return 'replay', db.execute(
+                'SELECT evicted FROM patch_tickets WHERE token=?', (token,)).fetchone()[0]
+        if state != 'valid':
+            raise PatchConflict()
+        return 'live', lo, hi
+
+    def _check_patch_scope(self, db, ops, lo, hi):
+        """Refuse edits that would move a key into or out of the checked range.
+
+        Primary keys are unique across the whole store, so an existing key
+        outside ``[lo, hi)`` may never be put or deleted here.
+        """
+        for op, key, _rank, _value in ops:
+            row = db.execute('SELECT rank FROM records WHERE key=?', (key,)).fetchone()
+            if row is not None and not (lo <= row[0] < hi):
+                raise ValueError('key %r already exists outside the checked range' % key)
+
+    @staticmethod
+    def _patch_after_state(ops):
+        """Digests the whole batch keeps or installs as primary bodies."""
+        return {hashlib.sha256(value.encode('utf-8')).hexdigest()
+                for op, _key, _rank, value in ops if op == 'put'}
+
+    def _patch_history_required(self, db, live_digests, touched_keys):
+        """History quota for the batch's final live primary rows.
+
+        The quota is computed from the whole post-batch view, never from
+        per-edit deltas: a swap of two bodies leaves both digests live, so it
+        must not be rejected just because sequential application would
+        temporarily archive one of them. Bodies still needed by a scan and no
+        longer carried by any final primary record are retained; bytes are
+        counted once per distinct digest.
+        """
+        remaining = self._remaining_digests(db)
+        if not remaining:
+            return 0, {}
+        live = set(live_digests)
+        for key, digest in db.execute('SELECT key,digest FROM record_digests').fetchall():
+            if key not in touched_keys:
+                live.add(digest)
+        history = {digest: size for digest, size in remaining.items()
+                   if digest not in live}
+        stored = {row[0] for row in db.execute('SELECT digest FROM scan_bodies')}
+        missing = {digest: size for digest, size in history.items()
+                   if digest not in stored}
+        return sum(history.values()), missing
+
+    @staticmethod
+    def _patch_archive(db, missing, ops):
+        """Retain missing scan bodies from the batch's pre-state or its own puts."""
+        for digest, size in missing.items():
+            source_rows = db.execute(
+                'SELECT r.value FROM records r JOIN record_digests d ON d.key = r.key '
+                'WHERE d.digest = ? LIMIT 1', (digest,)).fetchone()
+            if source_rows is not None:
+                body = source_rows[0].encode('utf-8')
+            else:
+                body = None
+                for op, key, _rank, value in ops:
+                    if op == 'put' and hashlib.sha256(
+                            value.encode('utf-8')).hexdigest() == digest:
+                        body = value.encode('utf-8')
+                        break
+                if body is None:
+                    raise RuntimeError('retained patch body %s is no longer available'
+                                       % digest)
+            db.execute('INSERT OR IGNORE INTO scan_bodies(digest,body,size) VALUES (?,?,?)',
+                       (digest, body, size))
+
+    @staticmethod
+    def _invalidate_tickets(db, old_rank, new_rank):
+        """Permanently invalidate tickets whose checked range covers a touched rank."""
+        ranks = (old_rank, new_rank) if old_rank != new_rank else (old_rank,)
+        for rank in ranks:
+            db.execute(
+                "UPDATE patch_tickets SET state='invalid' WHERE state='valid' "
+                'AND lo<=? AND hi>?', (rank, rank))
+
+    @staticmethod
+    def _reserve_patch_ranges(db, old_rank, new_rank):
+        """Refuse a competing primary write while a valid ticket covers it.
+
+        The check and the write share one IMMEDIATE transaction, so a
+        competing writer either commits first and invalidates the ticket or is
+        refused with :class:`PatchReserved` while every original row, scan and
+        cache entry stays untouched.
+        """
+        ranks = (old_rank, new_rank) if old_rank != new_rank else (old_rank,)
+        for rank in ranks:
+            if db.execute(
+                    "SELECT 1 FROM patch_tickets WHERE state='valid' "
+                    'AND lo<=? AND hi>?', (rank, rank)).fetchone() is not None:
+                raise PatchReserved()
+
+    def preview_patch(self, start, stop):
+        """Check one committed view of ``[start, stop)`` and issue a ticket.
+
+        Returns a :class:`PatchPreview` whose ``rows`` are every complete
+        ``(key, rank, value)`` tuple of that view ordered by ``(rank, key)``.
+        The ticket is opaque and bound to this database file: it survives
+        reopening this store but is unusable from any other file. At most two
+        tickets are retained per database (completed ones included until
+        closed), and a still-valid ticket interval may not overlap a new one;
+        both situations raise :class:`PatchBusy`. The returned view holds no
+        transaction, lock or scan budget afterwards.
+        """
+        # A standby target must never expose its unactivated primary rows.
+        # A sealed source still owns its rows though it may no longer write,
+        # so a checked view stays readable there. Only a valid ticket can
+        # ever be turned into a primary write, and that path re-checks the
+        # persisted write ownership inside its own write transaction.
+        self._enforce_standby_read()
+        self._validate_patch_range(start, stop)
+        with self._write() as db:
+            open_count = db.execute('SELECT COUNT(*) FROM patch_tickets').fetchone()[0]
+            if open_count >= MAX_PATCH_TICKETS:
+                raise PatchBusy('at most %d patch tickets may be retained'
+                                % MAX_PATCH_TICKETS)
+            overlap = db.execute(
+                "SELECT 1 FROM patch_tickets WHERE state='valid' AND lo<? AND hi>?",
+                (stop, start)).fetchone()
+            if overlap is not None:
+                raise PatchBusy('the checked range overlaps a still-valid ticket')
+            rows = []
+            total = 0
+            for key, rank, value in db.execute(
+                    'SELECT key,rank,value FROM records WHERE rank>=? AND rank<? '
+                    'ORDER BY rank,key', (start, stop)):
+                if len(rows) >= MAX_PATCH_ROWS:
+                    raise ValueError('a checked range may contain at most %d rows'
+                                     % MAX_PATCH_ROWS)
+                self._validate_key_value(key, value, MAX_BODY_BYTES)
+                total += len(value.encode('utf-8'))
+                if total > MAX_PATCH_TOTAL:
+                    raise ValueError('cumulative checked bodies exceed %d bytes'
+                                     % MAX_PATCH_TOTAL)
+                rows.append((key, rank, value))
+            token = secrets.token_urlsafe(24)
+            db.execute('INSERT INTO patch_tickets(token,lo,hi,state,evicted) '
+                       "VALUES (?,?,?,'valid',NULL)", (token, start, stop))
+        return PatchPreview(token, tuple(rows))
+
+    def close_patch(self, token):
+        """Close and release one ticket, valid or completed. Returns ``None``."""
+        if not isinstance(token, str) or not token:
+            raise ValueError('token must be a non-empty string')
+        with self._write() as db:
+            result = db.execute('DELETE FROM patch_tickets WHERE token=?',
+                                (token,)).rowcount
+            if result == 0:
+                raise ValueError('unknown patch token')
+            db.execute('DELETE FROM patch_edit_ops WHERE token=?', (token,))
+        return None
+
+    def apply_patch(self, token, edits):
+        """Commit one batch of checked edits for a valid preview ticket.
+
+        All edits commit together (primary rows, retained scan bodies, legacy
+        window eviction, prime invalidation and ticket completion) or not at
+        all. A completed ticket resends only the identical edit batch and
+        returns its original eviction count. Illegal edits, a foreign ticket
+        and edits outside the checked range raise ``ValueError``; a ticket
+        invalidated by a competing write raises :class:`PatchConflict`.
+        """
+        self._enforce_standby_read()
+        if not isinstance(token, str) or not token:
+            raise ValueError('token must be a non-empty string')
+        if not isinstance(edits, (tuple, list)) or not (1 <= len(edits) <= MAX_PATCH_EDITS):
+            raise ValueError('edits must be a list or tuple of 1 to %d entries'
+                             % MAX_PATCH_EDITS)
+        with self._write() as db:
+            self._enforce_write_ownership(db)
+            # Format, then ticket identity, before any range judgement.
+            probe = db.execute('SELECT lo,hi,state FROM patch_tickets WHERE token=?',
+                               (token,)).fetchone()
+            if probe is None:
+                raise ValueError('unknown patch token')
+            lo, hi = probe[0], probe[1]
+            ops = self._parse_patch_edits(edits, lo, hi, MAX_PATCH_EDIT_TOTAL)
+            outcome = self._check_patch_state(db, token, ops)
+            if outcome[0] == 'replay':
+                return outcome[1]
+            self._check_patch_scope(db, ops, lo, hi)
+
+            live_digests = self._patch_after_state(ops)
+            touched_keys = {key for _op, key, _rank, _value in ops}
+            missing = {}
+            if self._quota is not None:
+                self._backfill_digests(db)
+                required, missing = self._patch_history_required(
+                    db, live_digests, touched_keys)
+                if required > self._quota:
+                    raise ScanHistoryFull(required, self._quota)
+            self._patch_archive(db, missing, ops)
+
+            evicted = 0
+            for op, key, rank, value in ops:
+                old = db.execute('SELECT rank,value FROM records WHERE key=?',
+                                 (key,)).fetchone()
+                if op == 'delete':
+                    if old is None:
+                        continue
+                    db.execute('DELETE FROM records WHERE key=?', (key,))
+                    db.execute('DELETE FROM record_digests WHERE key=?', (key,))
+                    evicted += self._evict(db, old[0], old[0])
+                    self._invalidate_primes(db, old[0], old[0])
+                    continue
+                if old == (rank, value):
+                    continue
+                body = value.encode('utf-8')
+                db.execute('INSERT INTO records VALUES (?,?,?) ON CONFLICT(key) DO UPDATE '
+                           'SET rank=excluded.rank,value=excluded.value', (key, rank, value))
+                db.execute('INSERT INTO record_digests(key,digest,size) VALUES (?,?,?) '
+                           'ON CONFLICT(key) DO UPDATE SET digest=excluded.digest,'
+                           'size=excluded.size',
+                           (key, hashlib.sha256(body).hexdigest(), len(body)))
+                old_rank = old[0] if old is not None else rank
+                evicted += self._evict(db, old_rank, rank)
+                self._invalidate_primes(db, old_rank, rank)
+            self._gc_bodies(db)
+
+            # Edits can only touch ranks inside this ticket's own interval and
+            # no other valid ticket may overlap, so completing this ticket
+            # never disturbs another usable one.
+            db.execute('DELETE FROM patch_edit_ops WHERE token=?', (token,))
+            db.executemany(
+                'INSERT INTO patch_edit_ops(token,op,key,rank,value) VALUES (?,?,?,?,?)',
+                [(token, op, key, rank, value) for op, key, rank, value in ops])
+            db.execute("UPDATE patch_tickets SET state='completed', evicted=? "
+                       'WHERE token=?', (evicted, token))
+            self._bump_commit_seq(db)
+            if self.fault is not None:
+                self.fault('before_commit')
+            return evicted
 
     @staticmethod
     def _backfill_digests(db):
@@ -516,6 +879,7 @@ class RangeStore:
             old = db.execute('SELECT rank,value FROM records WHERE key=?', (key,)).fetchone()
             if old == (rank, value):
                 return 0
+            self._reserve_patch_ranges(db, old[0] if old is not None else rank, rank)
             missing = {}
             if self._quota is not None:
                 required, missing = self._history_required(
@@ -537,6 +901,7 @@ class RangeStore:
                 self.fault('before_commit')
             old_rank = old[0] if old is not None else rank
             self._invalidate_primes(db, old_rank, rank)
+            self._invalidate_tickets(db, old_rank, rank)
             self._bump_commit_seq(db)
             return self._evict(db, old_rank, rank)
 
@@ -546,6 +911,7 @@ class RangeStore:
             old = db.execute('SELECT rank FROM records WHERE key=?', (key,)).fetchone()
             if old is None:
                 return 0
+            self._reserve_patch_ranges(db, old[0], old[0])
             missing = {}
             if self._quota is not None:
                 required, missing = self._history_required(db, frozenset(), except_key=key)
@@ -558,6 +924,7 @@ class RangeStore:
             if self.fault is not None:
                 self.fault('before_commit')
             self._invalidate_primes(db, old[0], old[0])
+            self._invalidate_tickets(db, old[0], old[0])
             self._bump_commit_seq(db)
             return self._evict(db, old[0], old[0])
 

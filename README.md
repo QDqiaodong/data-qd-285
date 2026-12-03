@@ -227,6 +227,131 @@ commit a record move from inside a `before_origin` callback, proving that one
 concurrent write completes while the read stays consistent with a single
 committed view and bills only the rows it actually fetched.
 
+## Checked range previews with atomic patch application
+
+Maintainers often inspect one range of rows and then prepare a batch of
+revisions for exactly that data, for example swapping the bodies two keys
+reference and moving one of them to a new rank. `preview_patch(start, stop)`
+returns a `PatchPreview(token, rows)` whose `rows` are every complete
+`(key, rank, value)` tuple of one committed view ordered by `(rank, key)`;
+empty intervals are valid. The endpoints are increasing signed 64-bit
+integers (booleans rejected) and the interval is half-open. One check covers
+at most 1,024 rows and 8 MiB of UTF-8 bodies; identical bodies found in
+several rows are billed per row. Each row's key is limited to 256 UTF-8 bytes
+and its body to 640 KiB. Crossing any limit raises `ValueError` without
+issuing a ticket.
+
+The returned `token` is an opaque non-empty string bound to that database
+file: reopening the store keeps the ticket usable, but any other database
+rejects it. A database retains at most two tickets — completed but unclosed
+ones count too — and a still-valid ticket interval may not overlap a new one
+(adjacent intervals are fine). Full slots or a valid overlap raise
+`PatchBusy`. `close_patch(token)` releases either kind and returns `None`;
+unknown, already-closed or foreign tokens raise `ValueError`. Checking a
+range and closing a ticket neither warms the query cache nor spends any
+prefix-scan budget, and no transaction or lock survives the call, so the
+maintainer can decide offline while other services keep writing.
+
+Any ordinary `put` or `delete` that actually changes a row whose old or new
+rank falls inside a still-valid checked interval competes with it, including
+an insert into a rank that held no row. This implementation resolves the
+race by refusing the competing write: it raises `PatchReserved` from inside
+the same commit transaction as the mutation, so the original rows, the scan
+state and the cache are untouched. Unrelated writes outside the interval, a
+write that changes nothing, and a rolled-back write leave the ticket valid.
+Because an already-invalidated ticket is never revived — even if another
+write later restores exactly the same content — a ticket is a one-shot
+decision about a committed state. Existing and reopened `RangeStore`
+instances all enforce this through the same transaction.
+
+`apply_patch(token, edits)` commits one batch for a valid ticket. `edits`
+holds 1 to 16 tuples, either `('put', key, rank, value)` or `('delete', key)`;
+keys must be unique non-empty text, each body is limited to 640 KiB, all
+`put` bodies together to 4 MiB, and every `put` rank must lie inside the
+checked interval. Primary keys are unique across the whole store, so any
+existing key that already sits outside the checked range is refused for both
+operations; deleting a key absent from the whole store is a legal no-op.
+Input format and ticket identity are checked first, then conflict state, and
+only a valid unapplied ticket proceeds to the current-record scope check.
+Illegal input, edits outside the range or a ticket issued by another database
+raise `ValueError`; a ticket invalidated by a competing write raises
+`PatchConflict`.
+
+History quota is judged on the whole batch's final surviving primary rows
+plus the bodies registered scans still need, never by applying edits one
+at a time: a body swap keeps both bodies live and must not be rejected just
+because sequential application would briefly archive one. Missing bodies
+still needed by a scan are retained once per distinct UTF-8 digest, and an
+overflow raises `ScanHistoryFull` with accurate `required_bytes` and the
+configured quota. A same-rank body replacement counts as a real change. Success
+evicts legacy cache windows by every actually changed old and new rank,
+invalidates those ranks' prime coverage, and returns the number of distinct
+evicted windows; other cached windows and uninvolved prime ranks survive. A
+legal batch with no actual change still completes the ticket, returns `0` and
+keeps every cache entry and prime rank. All of it — primary rows, retained
+scan bodies, cache eviction, prime invalidation and ticket completion —
+commits or rolls back as one SQLite transaction. Re-sending an identical
+batch (the order of the list does not matter) returns the original eviction
+count and confirms the original commit without re-executing it; different
+edits through the same completed ticket raise `ValueError`. A failed range or
+conflict check, a quota overflow or a failed SQLite write never consumes the
+ticket, so the same preview and edits can be retried.
+
+The standby-target `preview_patch` never reads primary rows and raises
+`HandoffOwnershipError(state='standby')`; a standby target and a sealed
+source refuse to apply revisions (`state='standby'` or `'sealed'`). Tickets
+belong to the original database file and do not travel with a handoff.
+Ordinary `query`, scans, exports, mirrors and write-ownership handoff keep
+working unchanged. New exceptions are exported from `range_cache`.
+
+```python
+from range_cache import PatchConflict, PatchReserved, RangeStore
+
+store = RangeStore('source.sqlite3', max_history_bytes=1024)
+store.put('a', 1, 'apple')
+store.put('b', 2, 'plum')
+store.put('z', 30, 'outside')
+store.query(0, 10)                     # warm the legacy window cache
+
+preview = store.preview_patch(0, 10)
+preview.rows                  # (('a', 1, 'apple'), ('b', 2, 'plum'))
+
+try:
+    store.put('phantom', 6, 'temp')    # competing insert inside the range
+except PatchReserved:
+    pass                               # refused; preview.token is still valid
+
+store.put('z', 30, 'moved-on')         # outside the range, commits normally
+
+evicted = store.apply_patch(preview.token,
+                            [('put', 'a', 4, 'plum'), ('put', 'b', 2, 'apple')])
+evicted                                # 1 or more distinct cached windows
+store.query(0, 10).rows                # (('b', 2, 'apple'), ('a', 4, 'plum'))
+# An identical resend returns the same eviction count; different edits
+# through the completed ticket raise ValueError.
+store.close_patch(preview.token)
+```
+
+A batch that would strand a body still needed by a registered scan raises
+`ScanHistoryFull` (with `required_bytes` and `max_history_bytes`) instead, and
+the ticket survives that rejection for a corrected retry. A competing write
+that wins the race instead leaves the ticket permanently invalid: the next
+`apply_patch` raises `PatchConflict`, even after another write restores the
+original rows. Check a fresh preview in that case.
+
+```sh
+python3 -B patch_demo.py
+python3 -B -m unittest -v test_range_patch
+```
+
+`patch_worker.py` is the separate-process entry point used by the tests to
+preview and close tickets, run competing writes, apply batches, inject a
+failure inside the real commit (raising after the primary rows are written but
+before COMMIT), and exit the process from that same seam. That proves a
+reopened store sees the complete pre-swap data, hot windows, prime coverage
+and pending scan page, and that the same ticket then completes the batch
+normally.
+
 ## Migrating write ownership between two SQLite files
 
 `RangeHandoff(source_path, target_path)` hands a live `RangeStore` from one
