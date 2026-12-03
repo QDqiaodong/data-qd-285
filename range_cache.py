@@ -2,9 +2,12 @@
 
 Also provides fixed-view range exports (:meth:`RangeStore.export_ranges`),
 offline edge mirrors (:class:`RangeMirror`) that stay readable while a new
-manifest is being filled and switched in atomically, and durable resumable
+manifest is being filled and switched in atomically, durable resumable
 range-scan paging (:meth:`RangeStore.start_scan` and friends) whose fixed
-views survive source writes inside a bounded retained-body quota.
+views survive source writes inside a bounded retained-body quota, and a
+single-host write-ownership handoff (:class:`RangeHandoff`) that moves a live
+:class:`RangeStore` from one SQLite file to another without losing confirmed
+writes.
 """
 import hashlib
 import json
@@ -43,7 +46,29 @@ MAX_ORIGIN_BUDGET = 256
 # A prefix read that keeps losing its committed view to concurrent writes
 # reselects a fresh view at most this many times before giving up.
 MAX_PREFIX_RESELECTS = 8
+
+# Handoff limits.
+MAX_HANDOFF_ID_BYTES = 64
+MAX_SEAL_BODY_BYTES = 1024 * 1024
 _HEX_DIGITS = frozenset('0123456789abcdef')
+
+
+class HandoffOwnershipError(Exception):
+    """Raised when a write or standby read violates the handoff ownership.
+
+    ``state`` is the persisted role state that refused the call:
+    ``'standby'`` for a target that has not been activated (also used for its
+    blocked read entries) and ``'sealed'`` for a source whose write ownership
+    has been permanently transferred away.
+    """
+
+    def __init__(self, state):
+        super().__init__('handoff ownership state %r does not allow this operation' % state)
+        self.state = state
+
+
+class HandoffNotReady(Exception):
+    """Raised when a target file has no durable handoff qualification yet."""
 
 
 @dataclass(frozen=True)
@@ -58,6 +83,13 @@ class PrefixResult:
     rows: tuple
     has_more: bool
     origin_rows: int
+
+
+@dataclass(frozen=True)
+class SealReceipt:
+    """Proof that one seal attempt transferred write ownership durably."""
+    handoff_id: str
+    transferred_body_bytes: int
 
 
 class PrefixBudgetExceeded(Exception):
@@ -117,6 +149,14 @@ class ScanHistoryFull(Exception):
 
 def _is_int(value):
     return type(value) is int
+
+
+def _validate_handoff_id(handoff_id):
+    if not isinstance(handoff_id, str) or \
+            not (1 <= len(handoff_id.encode('utf-8')) <= MAX_HANDOFF_ID_BYTES):
+        raise ValueError(
+            'handoff_id must be text of 1 to %d UTF-8 bytes' % MAX_HANDOFF_ID_BYTES)
+    return handoff_id
 
 
 def _normalize_windows(windows):
@@ -291,12 +331,86 @@ class RangeStore:
                         'max_history_bytes must match the %d bytes configured when paging '
                         'was enabled on this store' % configured)
                 self._quota = configured
+            self._handoff_role = None
+            self._handoff_state = None
+            self._handoff_id = None
+            row = db.execute(
+                'SELECT handoff_id,role,state FROM handoff_state').fetchone()
+            if row is not None:
+                self._handoff_id, self._handoff_role, self._handoff_state = row
 
     @contextmanager
     def _write(self):
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
             db.execute('BEGIN IMMEDIATE')
             yield db
+
+    @staticmethod
+    def _handoff_row(db):
+        return db.execute(
+            'SELECT handoff_id,role,state FROM handoff_state').fetchone()
+
+    def _enforce_write_ownership(self, db):
+        """Refuse writes on a sealed source or a not-yet-active target.
+
+        Re-read inside the write transaction so the decision shares the exact
+        commit boundary as the mutation: a seal flipping this file to
+        ``sealed`` cannot be followed by a committed write in another
+        connection, and a standby target can never commit primary rows.
+        """
+        row = self._handoff_row(db)
+        if row is None:
+            return
+        _handoff_id, role, state = row
+        if role == 'source' and state == 'sealed':
+            raise HandoffOwnershipError('sealed')
+        if role == 'target' and state != 'active':
+            raise HandoffOwnershipError('standby')
+
+    def _enforce_standby_read(self):
+        """Standby targets must not expose their unactivated primary data.
+
+        The cached role decides the fast path; when this instance still looks
+        like a standby the persisted state is re-read so an activation
+        committed by another process is observed without reopening.
+        """
+        if self._handoff_role != 'target':
+            return
+        if self._handoff_state == 'active':
+            return
+        with closing(sqlite3.connect(self.path, timeout=10)) as db:
+            row = db.execute(
+                'SELECT state FROM handoff_state WHERE role=?', ('target',)).fetchone()
+        if row is None or row[0] != 'active':
+            raise HandoffOwnershipError('standby')
+        self._handoff_state = 'active'
+
+    def activate_handoff(self, handoff_id):
+        """Activate a prepared target file without touching the source file.
+
+        Only the target database and its ordinary SQLite side files are
+        needed, so the source file may already be gone. A target with no
+        sealed-and-ready qualification raises :class:`HandoffNotReady`; the
+        wrong id or a file that is not a handoff target raises
+        :class:`ValueError`. Re-activation just confirms the existing result
+        and never resets writes made after activation.
+        """
+        _validate_handoff_id(handoff_id)
+        with self._write() as db:
+            row = self._handoff_row(db)
+            if row is None or row[1] != 'target':
+                raise ValueError('this store is not a handoff target')
+            stored_id, _role, state = row
+            if stored_id != handoff_id:
+                raise ValueError('handoff_id does not match this target')
+            if state == 'active':
+                return handoff_id
+            if state != 'sealed':
+                raise HandoffNotReady('target has no sealed handoff to activate')
+            db.execute("UPDATE handoff_state SET state='active' WHERE handoff_id=?",
+                       (handoff_id,))
+        self._handoff_state = 'active'
+        return handoff_id
 
     @staticmethod
     def _create_schema(db):
@@ -337,6 +451,20 @@ class RangeStore:
         # evidence, rows and has_more belong to one committed state.
         db.execute("INSERT OR IGNORE INTO scan_meta(key,value) "
                    "VALUES('prime_commit_seq',0)")
+        # Handoff bookkeeping. A participating database carries exactly one
+        # row describing its role ('source' or 'target') and the persisted
+        # state of that role. The remaining tables are only populated on the
+        # standby target and hold the prepared baseline plus the seal delta.
+        db.execute('CREATE TABLE IF NOT EXISTS handoff_state (handoff_id TEXT PRIMARY KEY, '
+                   'role TEXT NOT NULL, state TEXT NOT NULL, '
+                   'peer_path TEXT NOT NULL, detail TEXT)')
+        db.execute('CREATE TABLE IF NOT EXISTS handoff_baseline (key TEXT PRIMARY KEY, '
+                   'rank INTEGER NOT NULL, value TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS handoff_bodies (digest TEXT PRIMARY KEY, '
+                   'body BLOB NOT NULL, size INTEGER NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS handoff_pending (op TEXT NOT NULL, key TEXT NOT NULL, '
+                   'rank INTEGER, value TEXT, digest TEXT, size INTEGER, '
+                   'PRIMARY KEY (op, key)) WITHOUT ROWID')
 
     @staticmethod
     def _body_info(value):
@@ -367,6 +495,7 @@ class RangeStore:
                        (key, hashlib.sha256(body).hexdigest(), len(body)))
 
     def query(self, start, stop):
+        self._enforce_standby_read()
         if type(start) is not int or type(stop) is not int or start >= stop:
             raise ValueError('range requires increasing integer endpoints')
         with self._write() as db:
@@ -383,6 +512,7 @@ class RangeStore:
             raise ValueError('required: text key, integer rank, text value')
         digest, size = self._body_info(value)
         with self._write() as db:
+            self._enforce_write_ownership(db)
             old = db.execute('SELECT rank,value FROM records WHERE key=?', (key,)).fetchone()
             if old == (rank, value):
                 return 0
@@ -412,6 +542,7 @@ class RangeStore:
 
     def delete(self, key):
         with self._write() as db:
+            self._enforce_write_ownership(db)
             old = db.execute('SELECT rank FROM records WHERE key=?', (key,)).fetchone()
             if old is None:
                 return 0
@@ -449,6 +580,7 @@ class RangeStore:
         if stop - start > MAX_PRIME_WIDTH:
             raise ValueError('a prime window may span at most %d integer ranks'
                              % MAX_PRIME_WIDTH)
+        self._enforce_standby_read()
         with self._write() as db:
             rows = db.execute(
                 'SELECT key,rank,value FROM records WHERE rank>=? AND rank<? '
@@ -512,6 +644,7 @@ class RangeStore:
                              % MAX_ORIGIN_BUDGET)
         if before_origin is not None and not callable(before_origin):
             raise ValueError('before_origin must be callable or None')
+        self._enforce_standby_read()
 
         spent = 0
         attempts = 0
@@ -777,6 +910,7 @@ class RangeStore:
     # ------------------------------------------------------------------ scans
 
     def start_scan(self, scan_id, start, stop, *, page_size):
+        self._enforce_standby_read()
         self._require_paging()
         self._validate_scan_id(scan_id)
         if not (_is_int(start) and _is_int(stop)) or \
@@ -935,6 +1069,7 @@ class RangeStore:
         other connections keep committing while the export stays open and no
         export body bytes are held in Python memory.
         """
+        self._enforce_standby_read()
         with RangeExport._count_lock:
             if RangeExport._open_count >= RangeExport._max_open:
                 raise RuntimeError('at most two exports may remain open per process')
@@ -995,6 +1130,413 @@ class RangeStore:
         rows = tuple(rows)
         manifest = RangeManifest(_manifest_id(windows, rows), windows, rows)
         return manifest
+
+
+def _connect_owned(path):
+    """A manual-transaction connection in the durable DELETE journal mode."""
+    conn = sqlite3.connect(path, timeout=10, isolation_level=None)
+    conn.execute('PRAGMA journal_mode=DELETE')
+    conn.execute('PRAGMA temp_store=MEMORY')
+    return conn
+
+
+def _fsync_directory(path):
+    directory = os.path.dirname(os.path.abspath(path)) or '.'
+    handle = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+
+
+class RangeHandoff:
+    """One write-ownership handoff between two SQLite files on one host.
+
+    The lifecycle is :meth:`prepare` (one full committed copy into a standby
+    target), :meth:`seal` (a short write pause plus a bounded delta transfer
+    that revokes the source and qualifies the target) and
+    :meth:`RangeStore.activate_handoff` on the target file, which needs no
+    access to the source at all.
+    """
+
+    def __init__(self, source_path, target_path):
+        self.source_path = os.path.abspath(os.fspath(source_path))
+        self.target_path = os.path.abspath(os.fspath(target_path))
+        if self.source_path == self.target_path:
+            raise ValueError('source and target must be different file paths')
+        # Test seam: when set, called with a stage name from inside seal().
+        # 'after_source_seal' fires after the source flip is durably committed
+        # but before the target is qualified to activate.
+        self.fault = None
+
+    def _fault(self, stage):
+        if self.fault is not None:
+            self.fault(stage)
+
+    # ------------------------------------------------------------ registration
+    @staticmethod
+    def _state_row(conn):
+        return conn.execute(
+            'SELECT handoff_id,role,state,peer_path,detail FROM handoff_state'
+        ).fetchone()
+
+    def _open_registered(self, path, role, handoff_id, peer_path):
+        conn = _connect_owned(path)
+        try:
+            RangeStore._create_schema(conn)
+            row = self._state_row(conn)
+        except BaseException:
+            conn.close()
+            raise
+        if row is None or row[1] != role or row[0] != handoff_id or row[3] != peer_path:
+            conn.close()
+            raise ValueError(
+                'handoff registration at %s does not match id=%r role=%r'
+                % (path, handoff_id, role))
+        return conn
+
+    # ----------------------------------------------------------------- prepare
+    def prepare(self, handoff_id):
+        """Copy one committed view of all source primary records into target.
+
+        The source keeps accepting normal writes afterwards. Re-sending the
+        same id and paths never replaces the prepared copy or erases confirmed
+        source writes; any conflicting registration or pre-existing target
+        file raises ``ValueError``.
+        """
+        _validate_handoff_id(handoff_id)
+        if not os.path.isfile(self.source_path):
+            raise ValueError('source database does not exist: %s' % self.source_path)
+        target_dir = os.path.dirname(self.target_path) or '.'
+        if not os.path.isdir(target_dir):
+            raise ValueError('target directory does not exist: %s' % target_dir)
+        if os.path.exists(self.target_path):
+            # The only acceptable pre-existing target is our own registered
+            # standby from a previous prepare with the same id and paths.
+            with closing(_connect_owned(self.target_path)) as target:
+                RangeStore._create_schema(target)
+                row = self._state_row(target)
+                if row is None or row[1] != 'target' or row[0] != handoff_id \
+                        or row[3] != self.source_path:
+                    raise ValueError(
+                        'target file already exists and is not the registered standby '
+                        'for this handoff: %s' % self.target_path)
+            self._assert_source_registration(handoff_id)
+            return None
+
+        if os.stat(self.source_path).st_dev != os.stat(target_dir).st_dev:
+            raise ValueError('source and target must reside on the same local file system')
+
+        with closing(_connect_owned(self.source_path)) as source:
+            RangeStore._create_schema(source)
+            row = self._state_row(source)
+            if row is not None:
+                if row[1] != 'source' or row[0] != handoff_id or \
+                        row[3] != self.target_path:
+                    raise ValueError('source already participates in a different handoff')
+                # Registration survived but the target file is gone. Re-run the
+                # copy; the registered id and paths are unchanged.
+            else:
+                source.execute('BEGIN IMMEDIATE')
+                source.execute(
+                    'INSERT INTO handoff_state(handoff_id,role,state,peer_path,detail) '
+                    "VALUES (?, 'source', 'prepared', ?, NULL)",
+                    (handoff_id, self.target_path))
+                source.commit()
+            self._copy_committed_view(source, handoff_id)
+        return None
+
+    def _assert_source_registration(self, handoff_id):
+        with closing(_connect_owned(self.source_path)) as source:
+            RangeStore._create_schema(source)
+            row = self._state_row(source)
+            if row is None or row[1] != 'source' or row[0] != handoff_id or \
+                    row[3] != self.target_path:
+                raise ValueError('source registration does not match this handoff')
+
+    def _copy_committed_view(self, source, handoff_id):
+        """Copy the full source view once, into an atomically renamed target."""
+        fd, tmp_path = tempfile.mkstemp(
+            prefix='.handoff-prepare-', dir=os.path.dirname(self.target_path))
+        os.close(fd)
+        target = None
+        try:
+            target = _connect_owned(tmp_path)
+            RangeStore._create_schema(target)
+            target.execute('BEGIN IMMEDIATE')
+            target.execute(
+                'INSERT INTO handoff_state(handoff_id,role,state,peer_path,detail) '
+                "VALUES (?, 'target', 'standby', ?, NULL)",
+                (handoff_id, self.source_path))
+            source.execute('BEGIN')
+            seen_bodies = set()
+            row_count = 0
+            cumulative = 0
+            try:
+                for key, rank, value in source.execute(
+                        'SELECT key,rank,value FROM records ORDER BY rank,key'):
+                    row_count += 1
+                    if row_count > MAX_EXPORT_ROWS:
+                        raise ValueError(
+                            'a handoff view may contain at most %d rows' % MAX_EXPORT_ROWS)
+                    if len(key.encode('utf-8')) > MAX_KEY_BYTES:
+                        raise ValueError('handoff key exceeds %d UTF-8 bytes' % MAX_KEY_BYTES)
+                    body = value.encode('utf-8')
+                    size = len(body)
+                    if size > MAX_BODY_BYTES:
+                        raise ValueError('a single handoff body exceeds %d bytes' % MAX_BODY_BYTES)
+                    cumulative += size
+                    if cumulative > MAX_EXPORT_TOTAL:
+                        raise ValueError(
+                            'cumulative handoff bodies exceed %d bytes' % MAX_EXPORT_TOTAL)
+                    digest = hashlib.sha256(body).hexdigest()
+                    target.execute('INSERT INTO records(key,rank,value) VALUES (?,?,?)',
+                                   (key, rank, value))
+                    target.execute(
+                        'INSERT INTO record_digests(key,digest,size) VALUES (?,?,?)',
+                        (key, digest, size))
+                    target.execute(
+                        'INSERT INTO handoff_baseline(key,rank,value) VALUES (?,?,?)',
+                        (key, rank, value))
+                    if digest not in seen_bodies:
+                        seen_bodies.add(digest)
+                        target.execute(
+                            'INSERT INTO handoff_bodies(digest,body,size) VALUES (?,?,?)',
+                            (digest, body, size))
+            finally:
+                source.commit()
+            target.commit()
+            target.close()
+            target = None
+            os.replace(tmp_path, self.target_path)
+            _fsync_directory(self.target_path)
+        except BaseException:
+            if target is not None:
+                target.close()
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+
+    # -------------------------------------------------------------------- seal
+    def seal(self, handoff_id, *, before_ready=None):
+        """Revoke the source and durably qualify the target for activation.
+
+        Only bodies missing from the prepared target move, and the body bytes
+        read from the source side for this attempt are metered and capped at
+        :data:`MAX_SEAL_BODY_BYTES`. Returns a :class:`SealReceipt`; re-sending
+        an already completed seal returns the original receipt without
+        re-importing anything.
+        """
+        _validate_handoff_id(handoff_id)
+        if before_ready is not None and not callable(before_ready):
+            raise ValueError('before_ready must be callable or None')
+        if not os.path.isfile(self.target_path):
+            raise ValueError('target database does not exist: %s' % self.target_path)
+
+        with closing(self._open_registered(
+                self.source_path, 'source', handoff_id, self.target_path)) as source, \
+                closing(self._open_registered(
+                    self.target_path, 'target', handoff_id,
+                    self.source_path)) as target:
+            source_row = self._state_row(source)
+            target_row = self._state_row(target)
+            if target_row[2] in ('sealed', 'active'):
+                # Idempotent resend of a completed seal: no re-import, no
+                # callback. Only finish a source flip that a crash interrupted.
+                if source_row[2] != 'sealed':
+                    source.execute('BEGIN IMMEDIATE')
+                    source.execute(
+                        "UPDATE handoff_state SET state='sealed' WHERE handoff_id=?",
+                        (handoff_id,))
+                    source.commit()
+                return SealReceipt(handoff_id, json.loads(target_row[4])['transferred'])
+
+            meter = _BodyMeter(MAX_SEAL_BODY_BYTES)
+            # Stage A: a durable target-side delta against the current source
+            # view. The target stays a non-activatable standby after this
+            # commit. Locks are taken source-first, exactly like stage B.
+            already = self._stage_pending(source, target, meter)
+            if already is not None:
+                # A concurrent attempt completed the whole seal while we waited
+                # on the locks; report its receipt without a callback or import.
+                return already
+            # Real persistent storage has now been modified and the target is
+            # still not qualified; this is the crash-injection window.
+            if before_ready is not None:
+                before_ready()
+
+            # Stage B: pause source writes, reconcile any writes that landed
+            # after stage A, flip the source, then qualify the target.
+            source.execute('BEGIN IMMEDIATE')
+            try:
+                RangeStore._backfill_digests(source)
+                target.execute('BEGIN IMMEDIATE')
+                try:
+                    fresh = self._state_row(target)
+                    if fresh[2] in ('sealed', 'active'):
+                        # Another attempt qualified the target while this one
+                        # was waiting; keep its authoritative receipt.
+                        target.rollback()
+                        source.rollback()
+                        return SealReceipt(
+                            handoff_id, json.loads(fresh[4])['transferred'])
+                    self._apply_pending(source, target, meter)
+                    source.execute(
+                        "UPDATE handoff_state SET state='sealed' WHERE handoff_id=?",
+                        (handoff_id,))
+                    source.commit()
+                    # The source flip is now durable while the target is still
+                    # a standby; an exit here leaves exactly that split state.
+                    self._fault('after_source_seal')
+                    self._finalize_target(target, handoff_id, meter.bytes)
+                    target.commit()
+                except BaseException:
+                    target.rollback()
+                    raise
+            except BaseException:
+                source.rollback()
+                raise
+        return SealReceipt(handoff_id, meter.bytes)
+
+    def _stage_pending(self, source, target, meter):
+        """Stage the current source-vs-baseline delta durably on the target.
+
+        Stage A deliberately pauses no source writes: a legacy source first gets
+        its one-time digest backfill, then the source is read under an ordinary
+        read snapshot while the normal write path keeps committing. Only the
+        target write lock is taken here. The short source write pause happens
+        once, in stage B, to reconcile the last writes and flip ownership.
+        Returns a :class:`SealReceipt` early when a concurrent attempt already
+        finished the handoff, otherwise ``None``.
+        """
+        self._backfill_source(source)
+        source.execute('BEGIN')
+        try:
+            target.execute('BEGIN IMMEDIATE')
+            try:
+                existing = self._state_row(target)
+                if existing[2] in ('sealed', 'active'):
+                    target.rollback()
+                    source.rollback()
+                    return SealReceipt(
+                        existing[0], json.loads(existing[4])['transferred'])
+                self._apply_pending(source, target, meter)
+                target.commit()
+            except BaseException:
+                target.rollback()
+                raise
+        finally:
+            # The early-return path above already ended the read transaction.
+            if source.in_transaction:
+                source.commit()
+        return None
+
+    @staticmethod
+    def _backfill_source(source):
+        # Legacy sources created before record_digests need the side table
+        # filled once; modern sources have no missing rows, so this is a no-op.
+        source.execute('BEGIN IMMEDIATE')
+        try:
+            RangeStore._backfill_digests(source)
+            source.commit()
+        except BaseException:
+            source.rollback()
+            raise
+
+    def _apply_pending(self, source, target, meter):
+        # Both connections already hold open transactions; this only computes
+        # the diff against the prepared baseline and stages it on the target.
+        current = {}
+        for key, rank, value, digest, size in source.execute(
+                'SELECT r.key, r.rank, r.value, d.digest, d.size '
+                'FROM records r JOIN record_digests d ON d.key = r.key'):
+            current[key] = (rank, value, digest, size)
+        baseline = {key: (rank, value) for key, rank, value in target.execute(
+            'SELECT key, rank, value FROM handoff_baseline')}
+        available = {row[0] for row in target.execute(
+            'SELECT digest FROM handoff_bodies').fetchall()}
+
+        ops = []
+        fetched = {}
+        for key, (rank, value, digest, size) in current.items():
+            old = baseline.get(key)
+            if old is None or old != (rank, value):
+                ops.append(('upsert', key, rank, value, digest, size))
+                if digest not in available and digest not in fetched:
+                    # Read while this source view (or the seal write lock)
+                    # is held, so the bytes always match the digest above.
+                    fetched[digest] = self._read_source_body(source, key)
+        for key in baseline:
+            if key not in current:
+                ops.append(('delete', key, None, None, None, None))
+
+        # A durable write happens on every attempt, even with an empty delta,
+        # so before_ready always fires after real storage activity.
+        target.execute('DELETE FROM handoff_pending')
+        for op, key, rank, value, digest, size in ops:
+            if op == 'upsert' and digest not in available:
+                body = fetched[digest]
+                meter.charge(len(body))
+                target.execute(
+                    'INSERT OR IGNORE INTO handoff_bodies(digest,body,size) '
+                    'VALUES (?,?,?)', (digest, body, size))
+                available.add(digest)
+            target.execute(
+                'INSERT INTO handoff_pending(op,key,rank,value,digest,size) '
+                'VALUES (?,?,?,?,?,?)', (op, key, rank, value, digest, size))
+        target.execute(
+            'UPDATE handoff_state SET detail=? WHERE role=?',
+            (json.dumps({'attempt_staged': len(ops)}), 'target'))
+
+    @staticmethod
+    def _read_source_body(source, key):
+        row = source.execute('SELECT value FROM records WHERE key=?', (key,)).fetchone()
+        if row is None:
+            raise RuntimeError('source record %r vanished while sealing' % key)
+        return row[0].encode('utf-8')
+
+    @staticmethod
+    def _finalize_target(target, handoff_id, transferred):
+        """Rebuild primary records purely from target-side sealed data."""
+        desired = {key: (rank, value)
+                   for key, rank, value in target.execute(
+                       'SELECT key,rank,value FROM handoff_baseline')}
+        for op, key, rank, value in target.execute(
+                'SELECT op,key,rank,value FROM handoff_pending').fetchall():
+            if op == 'delete':
+                desired.pop(key, None)
+            else:
+                desired[key] = (rank, value)
+        target.execute('DELETE FROM records')
+        target.execute('DELETE FROM record_digests')
+        for key, (rank, value) in desired.items():
+            body = value.encode('utf-8')
+            target.execute('INSERT INTO records(key,rank,value) VALUES (?,?,?)',
+                           (key, rank, value))
+            target.execute(
+                'INSERT INTO record_digests(key,digest,size) VALUES (?,?,?)',
+                (key, hashlib.sha256(body).hexdigest(), len(body)))
+        target.execute(
+            "UPDATE handoff_state SET state='sealed', detail=? WHERE handoff_id=?",
+            (json.dumps({'transferred': transferred}), handoff_id))
+
+
+class _BodyMeter:
+    """Meters body bytes moved from the source side during one seal attempt."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.bytes = 0
+
+    def charge(self, size):
+        # Distinct digests already staged on the target side are neither read
+        # nor charged; only bodies actually fetched from the source reach here,
+        # so reading the same body again in a later attempt bills again.
+        self.bytes += size
+        if self.bytes > self.limit:
+            raise RuntimeError(
+                'seal would transfer %d body bytes, exceeding the %d byte attempt limit'
+                % (self.bytes, self.limit))
 
 
 class RangeMirror:

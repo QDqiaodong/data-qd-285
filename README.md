@@ -227,3 +227,89 @@ commit a record move from inside a `before_origin` callback, proving that one
 concurrent write completes while the read stays consistent with a single
 committed view and bills only the rows it actually fetched.
 
+## Migrating write ownership between two SQLite files
+
+`RangeHandoff(source_path, target_path)` hands a live `RangeStore` from one
+SQLite file to a new, initially absent file on the same local file system. The
+old callers keep using the same `put`/`delete` calls: the source stays writable
+after the initial copy, loses ownership exactly at the durable seal, and the
+target becomes the single writable store only after an explicit activation
+that needs no access to the source at all.
+
+- `prepare(handoff_id)` copies one committed view of every primary record into
+  the target, which is created as a `standby`. The source keeps accepting
+  normal writes; the standby rejects `put`/`delete` and every primary-data read
+  (`query`, `query_prefix`, `prime_prefix`, `export_ranges`, `start_scan`) with
+  `HandoffOwnershipError(state='standby')`. Re-sending the same id and paths is
+  a safe no-op that never replaces the copy or erases confirmed source writes;
+  a pre-existing unrelated target file or any mismatched registration raises
+  `ValueError` and nothing is overwritten.
+- `seal(handoff_id, *, before_ready=None)` revokes the source permanently and
+  durably qualifies the target, without activating it. It never re-copies the
+  prepared database: only bodies missing from the prepared target move, and
+  bytes read from the source side during one attempt are metered and capped at
+  1 MiB (`SealReceipt.transferred_body_bytes`; bodies already on the target are
+  not billed, and repeated reads of the same body bill repeatedly). Rewrites,
+  rank moves, inserts and deletes since `prepare` are all reflected; rolled-back
+  writes never appear. Re-sending a completed seal returns the original receipt.
+- `RangeStore(target_path).activate_handoff(handoff_id)` runs against the
+  target file alone, so the source may already be gone. A target without a
+  sealed qualification raises `HandoffNotReady`; a wrong id or a non-target
+  file raises `ValueError`. Only primary records migrate: the target starts as
+  a cold store with no cache, prime slots, scan progress or quota settings.
+
+Ownership is enforced inside the same write transaction as the mutation and is
+re-loaded on reopen, so a sealed source and a standby target reject every
+`put`/`delete` (even no-op ones) with `HandoffOwnershipError` carrying
+`state='sealed'` or `state='standby'`. The two stores are never writable at the
+same time; during a seal they may briefly both refuse writes.
+
+`before_ready` is an optional zero-argument test callback invoked once per
+attempt, after durable storage has been modified but while the target is still
+not activatable. A process that exits there leaves a recoverable state: a
+reopened target still raises `HandoffNotReady`, the source is either still
+writable or already sealed, and retrying `seal` from another process finishes
+the handoff without recopying the whole database.
+
+```python
+from range_cache import (HandoffNotReady, HandoffOwnershipError,
+                         RangeHandoff, RangeStore)
+
+source_store = RangeStore('source.sqlite3')
+source_store.put('a', 4, 'old-a')
+source_store.put('b', 6, 'bee')
+
+handoff = RangeHandoff('source.sqlite3', 'target.sqlite3')
+handoff.prepare('move-1')                 # full copy; source stays writable
+source_store.put('a', 11, 'new-a')        # confirmed write after the copy
+source_store.delete('b')
+
+# A crash inside before_ready leaves the target non-activatable; reopening and
+# re-calling seal with the same id completes the handoff, and a second call
+# returns the same receipt without re-importing.
+receipt = handoff.seal('move-1')          # SealReceipt('move-1', transferred=...)
+assert handoff.seal('move-1') == receipt
+
+try:
+    RangeStore('source.sqlite3').put('late', 12, 'late')
+except HandoffOwnershipError as exc:
+    exc.state                             # 'sealed'
+
+# The source file can now be removed entirely.
+target = RangeStore('target.sqlite3')
+target.activate_handoff('move-1')         # returns 'move-1'; source not needed
+target.query(0, 20).rows                  # (('a', 11, 'new-a'),)
+```
+
+A complete, runnable walkthrough (including a simulated `before_ready` crash,
+the retry, taking the source offline and activating from the target alone) is
+in `handoff_demo.py`; `handoff_worker.py` is the separate-process entry point
+used by the tests to run seals, hard-exit inside the real crash windows and
+drive cross-process writes, activation and ownership checks.
+
+```sh
+.venv/bin/python -B handoff_demo.py
+.venv/bin/python -B -m unittest -v test_range_handoff
+```
+
+
