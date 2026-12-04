@@ -438,3 +438,130 @@ drive cross-process writes, activation and ownership checks.
 ```
 
 
+
+## Sharded range store with atomic cross-shard writes and consistent reads
+
+`ShardedRangeStore.create(path, shards)` creates a sharded library inside an
+existing, empty directory using two or three distinct shard names of one to
+sixteen ASCII lowercase letters; the shard set is fixed afterwards and
+`ShardedRangeStore(path)` reopens an existing one. Creating into a non-empty
+directory or with an invalid configuration raises `ValueError` and never
+overwrites an existing library. Each shard is an independent SQLite file,
+`path/<shard>.sqlite3`, on the same machine and file system; a small
+`coordinator.sqlite3` in the same directory holds the fixed shard set,
+per-shard commit generations, open-client bookkeeping and the durable record
+of every cross-shard batch. Ordinary standalone `RangeStore` files keep
+working unchanged.
+
+Keys are `<shard>/<id>` text with exactly one slash, a non-empty UTF-8 id and
+a total length of at most 256 bytes; the prefix fixes the shard, so changing a
+rank never moves the key between files. Ranks and range endpoints are signed
+64-bit integers (booleans rejected); bodies are UTF-8 text whose lines are at
+most 640 KiB.
+
+`apply(edits, *, before_publish=None)` takes one to sixteen `('put', key,
+rank, value)` or `('delete', key)` tuples with unique keys and at most 4 MiB
+of put bodies; deleting an absent key or rewriting identical rank and body is
+a legal no-op. All validation precedes any storage change, so an illegal
+batch (including an unknown key prefix) makes zero modifications. Each shard
+slice is staged inside its own write transaction, so the primary rows and the
+shard's hot window cache stay unchanged and invisible until the publish
+point; an unrelated third shard is never locked and can still commit whole
+batches. The coordinator durably records the publish decision before any
+shard transaction commits, and each shard then commits its primary mutation
+and its legacy cache eviction together. The return value is
+`{shard: evicted}` for every shard the batch mentions, counting the distinct
+local cache windows actually evicted using the same old/new rank membership
+rules as `RangeStore`. A failure rolls back every staged shard and drops no
+hot cache; operating-system or SQLite write failures propagate rather than
+being reported as success.
+
+`before_publish()` is called once, without arguments, only for a batch with
+real modifications, after every affected shard's database write has happened
+but while the batch is still invisible. It may launch an independent process
+and wait for that process to commit an `apply` that only touches an unrelated
+third shard; that commit succeeds before the callback returns. A callback
+exception propagates and the current batch is never published. Exiting the
+process directly inside the callback needs no caller cleanup: on the next
+open the abandoned staging batch is rolled back (the staged shard
+transactions never committed, so the old primary records and hot caches
+survive), while the third shard's confirmed commit stays visible. An exit
+after the durable publish decision is instead completed on reopen, so a
+decided batch can never stay half-applied. Only batches whose owning process
+is dead are reconciled, so a live in-flight batch is never disturbed.
+
+Two read paths are offered. `query_shard(shard, start, stop)` reads one shard
+through its own legacy cache and returns the same `Page(rows, hit)` as
+`RangeStore.query`, caching windows with rows and empty windows alike;
+windows a later committed batch actually touches go cold, untouched windows
+keep hitting. `query(start, stop, *, after_first_read=None)` is the
+scheduler's whole-library read: it returns `(key, rank, value)` tuples from a
+half-open interval, sorted by `(rank, key)` with full `<shard>/<id>` keys,
+and never warms or evicts the per-shard caches. Each shard is read under a
+plain snapshot transaction while per-shard commit generations pin all slices
+to one committed state, so the result is always a state that really existed;
+a commit landing mid-read simply reselects a complete view. The optional
+`after_first_read(shard)` runs once after the first shard's candidate rows are
+obtained, with no lock held, so it may wait for another process's cross-shard
+`apply`; a single concurrent commit always still yields a complete old or new
+view, while sustained contention may raise the public `ShardReadBusy` rather
+than return a partial or mixed result.
+
+A missing shard file is never treated as an empty shard and no replacement
+database is created. Accessing that shard through `query_shard` or `apply`, or
+requesting the whole library through `query`, raises the public
+`ShardUnavailable`, whose `shard` attribute names the missing shard; a batch
+that mentions it publishes nothing, including its legal edits on other
+shards. With the metadata intact and only another shard missing, reads and
+writes limited to the complete shards keep working, and restoring the file
+exposes its original data again through the public entry points. At most four
+processes may hold a library open with operations in flight, and each sharded
+library retains at most 64 batch calls.
+
+```python
+from range_cache import ShardReadBusy, ShardUnavailable, ShardedRangeStore
+
+store = ShardedRangeStore.create('ranges', ['east', 'north', 'west'])
+store.apply([('put', 'east/a', 2, 'ea-old')])
+store.apply([('put', 'west/b', 5, 'wb-old')])
+
+# An atomic cross-shard batch; an unrelated shard may commit from inside the
+# callback, even from a separate process.
+def before_publish():
+    other = ShardedRangeStore('ranges')
+    other.apply([('put', 'north/n', 4, 'nn-live')])
+    other.close()
+
+store.apply([('put', 'east/a', 6, 'ea-new'),
+             ('put', 'west/b', 1, 'wb-new')],
+            before_publish=before_publish)
+
+store.query_shard('east', 0, 8)          # Page with per-shard cache semantics
+store.query(0, 8)                        # one consistent whole-library view
+
+def after_first_read(shard):
+    ...                                  # wait for a concurrent cross-shard apply
+try:
+    store.query(0, 8, after_first_read=after_first_read)
+except ShardReadBusy:
+    ...                                  # sustained contention only; retry later
+
+try:
+    store.query(0, 8)                    # after west.sqlite3 was moved away
+except ShardUnavailable as unavailable:
+    unavailable.shard                    # 'west'; east/north stay usable
+```
+
+```sh
+python3 -B shard_demo.py
+python3 -B shard_acceptance.py
+python3 -B -m unittest -v test_sharded_store
+```
+
+`shard_worker.py` is the separate-process entry point used by the tests: it
+commits batches through the real `apply` entry point, hard-exits inside
+`before_publish` (after launching and waiting on a real third-shard commit)
+or after the durable publish decision, holds a batch unpublished while a
+global read runs, and reports `ShardUnavailable`/`ShardReadBusy`
+structurally. The full project suite (`python3 -B -m unittest`) covers the new
+sharded tests together with every pre-existing `RangeStore` regression.

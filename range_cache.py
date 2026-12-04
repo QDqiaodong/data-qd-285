@@ -10,9 +10,11 @@ single-host write-ownership handoff (:class:`RangeHandoff`) that moves a live
 writes, plus checked-range previews whose revision batches commit atomically
 (:meth:`RangeStore.preview_patch` and :meth:`RangeStore.apply_patch`).
 """
+import atexit
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -59,6 +61,42 @@ MAX_PREFIX_RESELECTS = 8
 MAX_HANDOFF_ID_BYTES = 64
 MAX_SEAL_BODY_BYTES = 1024 * 1024
 _HEX_DIGITS = frozenset('0123456789abcdef')
+
+# Sharded range store limits.
+MIN_SHARDS = 2
+MAX_SHARDS = 3
+MAX_SHARD_NAME_LEN = 16
+MAX_SHARD_EDITS = 16
+MAX_SHARD_PUT_TOTAL = 4 * 1024 * 1024
+MAX_SHARD_ROWS = 4096
+MAX_SHARD_BODY_TOTAL = 16 * 1024 * 1024
+MAX_SHARD_BATCHES = 64
+MAX_SHARD_CLIENTS = 4
+# A global read whose chosen view keeps losing to concurrent commits reselects
+# a fresh committed view at most this many times before raising ShardReadBusy.
+MAX_SHARD_RESELECTS = 8
+_SHARD_NAME_RE = re.compile(r'^[a-z]{1,%d}$' % MAX_SHARD_NAME_LEN)
+
+
+class ShardUnavailable(Exception):
+    """Raised when an operation needs a shard whose SQLite file is missing.
+
+    The missing shard is never treated as empty and no empty replacement file
+    is created. ``shard`` names the missing shard.
+    """
+
+    def __init__(self, shard):
+        super().__init__('shard %r is unavailable (missing database file)' % shard)
+        self.shard = shard
+
+
+class ShardReadBusy(Exception):
+    """Raised when persistent concurrent commits prevent one consistent view.
+
+    A single concurrent commit never causes this: the global read reselects a
+    complete committed view. Only sustained contention exhausts the bounded
+    number of reselects, and no partial or mixed result is ever returned.
+    """
 
 
 class HandoffOwnershipError(Exception):
@@ -2137,3 +2175,632 @@ class RangeMirror:
             'WHERE m.manifest_id=? AND m.rank>=? AND m.rank<? ORDER BY m.rank,m.key',
             (self._active_id, start, stop)).fetchall()
         return tuple((key, rank, blob.decode('utf-8')) for key, rank, blob in rows)
+
+
+# ===================================================================== shards
+
+def _validate_shard_name(name, known=None):
+    if not isinstance(name, str) or not _SHARD_NAME_RE.match(name):
+        raise ValueError(
+            'shard name must be 1 to %d ASCII lowercase letters' % MAX_SHARD_NAME_LEN)
+    if known is not None and name not in known:
+        raise ValueError('unknown shard name: %r' % name)
+    return name
+
+
+def _validate_shard_range(start, stop):
+    if not (_is_int(start) and _is_int(stop)):
+        raise ValueError('range endpoints must be integers (booleans are not allowed)')
+    if not (INT64_MIN <= start < stop <= INT64_MAX):
+        raise ValueError('range requires increasing signed 64-bit integer endpoints')
+
+
+def _split_shard_key(key, shard_names):
+    """Parse and validate a ``<shard>/<id>`` key against the configuration."""
+    if not isinstance(key, str):
+        raise ValueError('key must be text')
+    if key.count('/') != 1:
+        raise ValueError('key must have the form <shard>/<id> with exactly one slash')
+    shard, ident = key.split('/')
+    if not ident:
+        raise ValueError('key id must be non-empty text')
+    if not _SHARD_NAME_RE.match(shard):
+        raise ValueError('key shard prefix must be 1 to %d ASCII lowercase letters'
+                         % MAX_SHARD_NAME_LEN)
+    if shard not in shard_names:
+        raise ValueError('unknown key prefix (shard): %r' % shard)
+    if len(key.encode('utf-8')) > MAX_KEY_BYTES:
+        raise ValueError('key exceeds %d UTF-8 bytes' % MAX_KEY_BYTES)
+    return shard, ident
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _shard_open(path):
+    """A manual-transaction SQLite connection using the durable DELETE journal."""
+    conn = sqlite3.connect(path, timeout=10, isolation_level=None,
+                           check_same_thread=False)
+    conn.execute('PRAGMA journal_mode=DELETE')
+    conn.execute('PRAGMA temp_store=MEMORY')
+    return conn
+
+
+def _shard_apply_staged(conn, batch_id, edits):
+    """Apply one batch inside an already-open shard write transaction.
+
+    Every primary mutation, legacy window eviction (old and new rank
+    membership, matching :meth:`RangeStore.put`/:meth:`RangeStore.delete`) and
+    the staging journal entry happen in this one transaction, so committing it
+    publishes the whole shard slice and rolling it back leaves no trace.
+    Returns the number of distinct cached windows evicted by actual changes.
+    """
+    evicted = 0
+    for op, key, rank, value in edits:
+        if op == 'delete':
+            old = conn.execute('SELECT rank FROM records WHERE key=?', (key,)).fetchone()
+            if old is None:
+                # A delete of an absent key is a legal no-op and journals
+                # nothing, so it never evicts and recovery never replays it.
+                continue
+            conn.execute('DELETE FROM records WHERE key=?', (key,))
+            conn.execute('DELETE FROM record_digests WHERE key=?', (key,))
+            evicted += RangeStore._evict(conn, old[0], old[0])
+            conn.execute('INSERT INTO shard_journal(batch_id,op,key,rank,value,state) '
+                         "VALUES (?,?,?,?,?,'staging')", (batch_id, 'delete', key, None, None))
+            continue
+        old = conn.execute('SELECT rank,value FROM records WHERE key=?', (key,)).fetchone()
+        if old == (rank, value):
+            # Writing identical rank and body is a legal no-op.
+            continue
+        body = value.encode('utf-8')
+        conn.execute('INSERT INTO records VALUES (?,?,?) ON CONFLICT(key) DO UPDATE '
+                     'SET rank=excluded.rank,value=excluded.value', (key, rank, value))
+        conn.execute(
+            'INSERT INTO record_digests(key,digest,size) VALUES (?,?,?) '
+            'ON CONFLICT(key) DO UPDATE SET digest=excluded.digest,size=excluded.size',
+            (key, hashlib.sha256(body).hexdigest(), len(body)))
+        old_rank = old[0] if old is not None else rank
+        evicted += RangeStore._evict(conn, old_rank, rank)
+        conn.execute('INSERT INTO shard_journal(batch_id,op,key,rank,value,state) '
+                     "VALUES (?,?,?,?,?,'staging')",
+                     (batch_id, 'put', key, rank, value))
+    return evicted
+
+
+def _shard_capacity_ok(conn):
+    """Check the post-staging per-shard row and cumulative-body limits."""
+    rows = conn.execute('SELECT COUNT(*) FROM records').fetchone()[0]
+    if rows > MAX_SHARD_ROWS:
+        return False
+    total = conn.execute(
+        'SELECT COALESCE(SUM(size),0) FROM record_digests').fetchone()[0]
+    return total <= MAX_SHARD_BODY_TOTAL
+
+
+class ShardedRangeStore:
+    """Several independent SQLite shard files with atomic cross-shard batches.
+
+    Each shard is a plain :class:`RangeStore` database (``<shard>.sqlite3``)
+    holding that shard's primary records and its own legacy window cache. A
+    small coordinator database in the same directory fixes the shard set,
+    tracks per-shard commit generations and open clients, and durably records
+    every cross-shard batch so a process exit mid-publish is reconciled on the
+    next open rather than leaving a half-published batch.
+    """
+
+    _COORDINATOR = 'coordinator.sqlite3'
+
+    def __init__(self, path):
+        self.path = os.path.abspath(os.fspath(path))
+        self._coord_path = os.path.join(self.path, self._COORDINATOR)
+        if not os.path.isfile(self._coord_path):
+            raise ValueError('not a sharded range store directory: %s' % self.path)
+        with closing(self._connect_coord()) as coord:
+            row = coord.execute(
+                "SELECT value FROM shard_meta WHERE key='shards'").fetchone()
+            if row is None:
+                raise ValueError(
+                    'coordinator database is missing its shard configuration')
+            self._shards = tuple(json.loads(row[0]))
+        self._shard_paths = {
+            name: os.path.join(self.path, '%s.sqlite3' % name) for name in self._shards}
+        self._reconcile_pending(allow_missing=True)
+        self._client_id = secrets.token_urlsafe(18)
+        self._register_client()
+        self._closed = False
+        # Test seam: when set, called with a stage name from inside apply().
+        # 'after_publish_decision' fires after the durable publish decision
+        # but before the shard transactions commit, so an exit there exercises
+        # reopen-driven completion of an already-decided cross-shard batch.
+        self.fault = None
+        atexit.register(self.close)
+
+    def _fault(self, stage):
+        if self.fault is not None:
+            self.fault(stage)
+
+    def _connect_coord(self):
+        # Every public operation opens its own coordinator connection, exactly
+        # like RangeStore opens one per call, so one ShardedRangeStore instance
+        # is safe to share between threads; SQLite file locks order the calls.
+        return _shard_open(self._coord_path)
+
+    # ------------------------------------------------------------- lifecycle
+    @classmethod
+    def create(cls, path, shards):
+        directory = os.path.abspath(os.fspath(path))
+        if not isinstance(shards, (list, tuple)) or \
+                not (MIN_SHARDS <= len(shards) <= MAX_SHARDS):
+            raise ValueError('shards must be a list or tuple of %d to %d names'
+                             % (MIN_SHARDS, MAX_SHARDS))
+        names = []
+        for name in shards:
+            if not isinstance(name, str) or not _SHARD_NAME_RE.match(name):
+                raise ValueError(
+                    'shard name must be 1 to %d ASCII lowercase letters' % MAX_SHARD_NAME_LEN)
+            if name in names:
+                raise ValueError('shard names must be distinct: %r' % name)
+            names.append(name)
+        if os.path.exists(directory):
+            if not os.path.isdir(directory) or os.listdir(directory):
+                raise ValueError('sharded store must be created in an existing empty directory')
+        else:
+            raise ValueError('sharded store directory does not exist: %s' % directory)
+
+        coord_path = os.path.join(directory, cls._COORDINATOR)
+        with closing(_shard_open(coord_path)) as coord:
+            cls._create_coordinator_schema(coord)
+            if coord.execute('SELECT COUNT(*) FROM shards').fetchone()[0]:
+                raise ValueError('sharded store already exists in %s' % directory)
+            coord.execute('BEGIN IMMEDIATE')
+            coord.executemany('INSERT INTO shards(name, ordinal, generation) VALUES (?,?,0)',
+                              [(name, idx) for idx, name in enumerate(names)])
+            coord.execute('INSERT INTO shard_meta(key,value) VALUES (?,?)',
+                          ('shards', json.dumps(names)))
+            coord.commit()
+        store = None
+        try:
+            for name in names:
+                shard_path = os.path.join(directory, '%s.sqlite3' % name)
+                # Building a normal RangeStore creates the standard primary,
+                # cache and side tables; the shard journal and local generation
+                # are added in the same file afterwards.
+                RangeStore(shard_path)
+                with closing(_shard_open(shard_path)) as conn:
+                    conn.execute('CREATE TABLE IF NOT EXISTS shard_journal ('
+                                 'batch_id TEXT NOT NULL, op TEXT NOT NULL, key TEXT NOT NULL, '
+                                 'rank INTEGER, value TEXT, state TEXT NOT NULL, '
+                                 'PRIMARY KEY (batch_id, key)) WITHOUT ROWID')
+                    conn.execute('CREATE TABLE IF NOT EXISTS shard_local_meta '
+                                 '(key TEXT PRIMARY KEY, value INTEGER NOT NULL)')
+                    conn.execute("INSERT OR IGNORE INTO shard_local_meta(key,value) "
+                                 "VALUES('generation',0)")
+            _fsync_directory(directory)
+            store = cls(directory)
+            return store
+        except BaseException:
+            if store is not None:
+                store.close()
+            raise
+
+    @staticmethod
+    def _create_coordinator_schema(conn):
+        conn.execute('CREATE TABLE IF NOT EXISTS shards (name TEXT PRIMARY KEY, '
+                     'ordinal INTEGER NOT NULL, generation INTEGER NOT NULL)')
+        conn.execute('CREATE TABLE IF NOT EXISTS shard_meta (key TEXT PRIMARY KEY, value TEXT)')
+        # The owner pid lets reopen distinguish a batch a live process is still
+        # publishing from one whose process died mid-publish: only batches of
+        # dead owners are reconciled, so a third shard can keep committing while
+        # another process holds an unrelated batch open.
+        conn.execute('CREATE TABLE IF NOT EXISTS batches (batch_id TEXT PRIMARY KEY, '
+                     'state TEXT NOT NULL, edits TEXT NOT NULL, pid INTEGER NOT NULL)')
+        conn.execute('CREATE TABLE IF NOT EXISTS shard_clients (client_id TEXT PRIMARY KEY, '
+                     'pid INTEGER NOT NULL)')
+
+    def _register_client(self):
+        pid = os.getpid()
+        with closing(self._connect_coord()) as coord:
+            coord.execute('BEGIN IMMEDIATE')
+            try:
+                stale = [cid for cid, owner in coord.execute(
+                    'SELECT client_id,pid FROM shard_clients').fetchall()
+                    if not _pid_alive(owner)]
+                coord.executemany('DELETE FROM shard_clients WHERE client_id=?',
+                                  [(cid,) for cid in stale])
+                active = coord.execute('SELECT COUNT(*) FROM shard_clients').fetchone()[0]
+                if active >= MAX_SHARD_CLIENTS:
+                    raise RuntimeError(
+                        'at most %d processes may hold an open sharded store at once'
+                        % MAX_SHARD_CLIENTS)
+                coord.execute('INSERT INTO shard_clients(client_id,pid) VALUES (?,?)',
+                              (self._client_id, pid))
+            except BaseException:
+                coord.rollback()
+                raise
+            else:
+                coord.commit()
+
+    def close(self):
+        """Release this process's client slot. Idempotent and safe at exit."""
+        if getattr(self, '_closed', True):
+            return
+        self._closed = True
+        try:
+            with closing(self._connect_coord()) as coord:
+                coord.execute('DELETE FROM shard_clients WHERE client_id=?',
+                              (self._client_id,))
+        except sqlite3.Error:
+            pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    # ------------------------------------------------------------- recovery
+    def _reconcile_pending(self, *, allow_missing):
+        with closing(self._connect_coord()) as coord:
+            # Only non-terminal batches can belong to a process that died
+            # mid-publish; committed and aborted rows are already settled and
+            # must never be re-labelled or replayed.
+            pending = coord.execute(
+                "SELECT batch_id,state,edits,pid FROM batches "
+                "WHERE state IN ('staging','publishing') ORDER BY rowid").fetchall()
+            for batch_id, state, payload, owner_pid in pending:
+                if _pid_alive(owner_pid):
+                    # A live process still owns this batch (for example this
+                    # process itself, or another process waiting in
+                    # before_publish). Leave every one of its shard locks and
+                    # rows exactly where they are.
+                    continue
+                edits = json.loads(payload)
+                by_shard = {}
+                for edit in edits:
+                    shard, _ident = _split_shard_key(edit[1], frozenset(self._shards))
+                    by_shard.setdefault(shard, []).append(edit)
+                commit = state == 'publishing'
+                try:
+                    for shard, shard_edits in by_shard.items():
+                        self._reconcile_shard(coord, batch_id, shard,
+                                              shard_edits, commit=commit)
+                except ShardUnavailable:
+                    if allow_missing:
+                        coord.commit()
+                        continue
+                    raise
+                coord.execute(
+                    "UPDATE batches SET state=? WHERE batch_id=?",
+                    ('committed' if commit else 'aborted', batch_id))
+                coord.commit()
+
+    def _reconcile_shard(self, coord, batch_id, shard, shard_edits, *, commit):
+        path = self._shard_paths[shard]
+        if not os.path.isfile(path):
+            # A missing shard cannot be reconciled; leave the batch row for a
+            # later reopen after the file is restored.
+            raise ShardUnavailable(shard)
+        with closing(_shard_open(path)) as conn:
+            journal = conn.execute(
+                'SELECT state FROM shard_journal WHERE batch_id=? LIMIT 1',
+                (batch_id,)).fetchone()
+            already_committed = journal is not None and journal[0] == 'committed'
+            if commit and not already_committed:
+                conn.execute('BEGIN IMMEDIATE')
+                _shard_apply_staged(conn, batch_id, shard_edits)
+                conn.execute("UPDATE shard_journal SET state='committed' WHERE batch_id=?",
+                             (batch_id,))
+                conn.execute("UPDATE shard_local_meta SET value=value+1 "
+                             "WHERE key='generation'")
+                conn.commit()
+            elif not commit and journal is not None and not already_committed:
+                conn.execute('BEGIN IMMEDIATE')
+                conn.execute('DELETE FROM shard_journal WHERE batch_id=?', (batch_id,))
+                conn.commit()
+            if already_committed or commit:
+                # Another process's open may already have advanced the
+                # coordinator generation; only catch it up when behind.
+                local_gen = conn.execute(
+                    "SELECT value FROM shard_local_meta WHERE key='generation'"
+                ).fetchone()[0]
+                coord_gen = coord.execute(
+                    'SELECT generation FROM shards WHERE name=?', (shard,)).fetchone()[0]
+                if local_gen > coord_gen:
+                    coord.execute('UPDATE shards SET generation=? WHERE name=?',
+                                  (local_gen, shard))
+
+    # ---------------------------------------------------------------- writes
+    def _require_shard_files(self, shards):
+        for shard in shards:
+            if not os.path.isfile(self._shard_paths[shard]):
+                raise ShardUnavailable(shard)
+
+    def _parse_edits(self, edits):
+        if not isinstance(edits, (tuple, list)) or \
+                not (1 <= len(edits) <= MAX_SHARD_EDITS):
+            raise ValueError('edits must be a list or tuple of 1 to %d entries'
+                             % MAX_SHARD_EDITS)
+        known = frozenset(self._shards)
+        parsed = []
+        seen = set()
+        put_bytes = 0
+        touched_shards = set()
+        for edit in edits:
+            if not isinstance(edit, (tuple, list)) or not edit:
+                raise ValueError('each edit must be a tuple')
+            op = edit[0]
+            if op == 'put':
+                if len(edit) != 4:
+                    raise ValueError('a put edit must be (put, key, rank, value)')
+                _op, key, rank, value = edit
+                if not _is_int(rank) or not (INT64_MIN <= rank <= INT64_MAX):
+                    raise ValueError('rank must be a signed 64-bit integer')
+                if not isinstance(value, str):
+                    raise ValueError('value must be UTF-8 text')
+                body = value.encode('utf-8')
+                if len(body) > MAX_BODY_BYTES:
+                    raise ValueError('a single body exceeds %d bytes' % MAX_BODY_BYTES)
+                for line in value.split('\n'):
+                    if len(line.encode('utf-8')) > MAX_BODY_BYTES:
+                        raise ValueError('each body line must be at most %d bytes'
+                                         % MAX_BODY_BYTES)
+                shard, _ident = _split_shard_key(key, known)
+                put_bytes += len(body)
+                if put_bytes > MAX_SHARD_PUT_TOTAL:
+                    raise ValueError('cumulative put bodies exceed %d bytes'
+                                     % MAX_SHARD_PUT_TOTAL)
+                parsed.append(('put', key, rank, value))
+            elif op == 'delete':
+                if len(edit) != 2:
+                    raise ValueError('a delete edit must be (delete, key)')
+                key = edit[1]
+                shard, _ident = _split_shard_key(key, known)
+                parsed.append(('delete', key, None, None))
+            else:
+                raise ValueError("edit operation must be 'put' or 'delete'")
+            if key in seen:
+                raise ValueError('each edited key must be unique within the batch')
+            seen.add(key)
+            touched_shards.add(shard)
+        return parsed, touched_shards
+
+    def apply(self, edits, *, before_publish=None):
+        """Atomically publish one batch across every shard it touches.
+
+        Returns ``{shard: evicted}`` for every shard the batch mentions, where
+        ``evicted`` counts the distinct local cache windows actually evicted.
+        All validation happens before any storage change, so illegal input
+        leaves zero modifications. A hard process exit inside
+        ``before_publish`` is reconciled on the next open: this batch stays
+        unpublished while unrelated confirmed commits remain visible.
+        """
+        if before_publish is not None and not callable(before_publish):
+            raise ValueError('before_publish must be callable or None')
+        parsed, touched = self._parse_edits(edits)
+        # A restored shard file may let an earlier interrupted batch finish
+        # before this new batch takes any lock.
+        self._reconcile_pending(allow_missing=True)
+        self._require_shard_files(touched)
+
+        by_shard = {name: [] for name in touched}
+        for edit in parsed:
+            shard, _ident = _split_shard_key(edit[1], frozenset(self._shards))
+            by_shard[shard].append(edit)
+
+        coord = self._connect_coord()
+        connections = {}
+        eviction = {}
+        generations = {}
+        batch_id = None
+        try:
+            coord.execute('BEGIN IMMEDIATE')
+            used = coord.execute('SELECT COUNT(*) FROM batches').fetchone()[0]
+            if used >= MAX_SHARD_BATCHES:
+                raise ValueError('at most %d batch calls are retained per sharded store'
+                                 % MAX_SHARD_BATCHES)
+            batch_id = secrets.token_urlsafe(24)
+            coord.execute(
+                'INSERT INTO batches(batch_id,state,edits,pid) VALUES (?,?,?,?)',
+                (batch_id, 'staging', json.dumps(parsed), os.getpid()))
+            coord.commit()
+
+            # Stage every shard slice in its own long-lived write transaction.
+            # The rows stay invisible and the shard's cache stays hot until
+            # commit; an unrelated third shard is never locked and keeps
+            # accepting whole batches of its own.
+            for shard, shard_edits in by_shard.items():
+                conn = _shard_open(self._shard_paths[shard])
+                connections[shard] = conn
+                conn.execute('BEGIN IMMEDIATE')
+                self._check_shard_generation(coord, shard, conn)
+                eviction[shard] = _shard_apply_staged(conn, batch_id, shard_edits)
+                # Judge the real post-batch working set inside this
+                # transaction; exceeding either limit rolls the whole shard
+                # slice back along with the rest of the batch.
+                if not _shard_capacity_ok(conn):
+                    raise ValueError(
+                        'shard %r would exceed its %d-row or %d-byte body capacity'
+                        % (shard, MAX_SHARD_ROWS, MAX_SHARD_BODY_TOTAL))
+
+            changed = any(
+                conn.execute('SELECT 1 FROM shard_journal WHERE batch_id=? LIMIT 1',
+                             (batch_id,)).fetchone() is not None
+                for conn in connections.values())
+            if changed and before_publish is not None:
+                # All shard writes are durable-pending but not visible, and no
+                # coordinator decision has been made. The callback may run a
+                # separate process that commits a batch on an untouched shard;
+                # that shard's locks are not held here.
+                before_publish()
+
+            # Durable publish decision before any shard commit: if this process
+            # dies from here on, the next open completes every shard slice.
+            coord.execute('BEGIN IMMEDIATE')
+            coord.execute("UPDATE batches SET state='publishing' WHERE batch_id=?",
+                          (batch_id,))
+            coord.commit()
+            self._fault('after_publish_decision')
+
+            for shard, conn in connections.items():
+                conn.execute("UPDATE shard_journal SET state='committed' WHERE batch_id=?",
+                             (batch_id,))
+                conn.execute("UPDATE shard_local_meta SET value=value+1 "
+                             "WHERE key='generation'")
+                local_gen = conn.execute(
+                    "SELECT value FROM shard_local_meta WHERE key='generation'").fetchone()[0]
+                conn.commit()
+                generations[shard] = local_gen
+            # One coordinator transaction records every new generation and
+            # closes the batch; a crash before it simply re-runs reconciliation
+            # on the next open against the already-committed shard journals.
+            coord.execute('BEGIN IMMEDIATE')
+            for shard, local_gen in generations.items():
+                coord.execute('UPDATE shards SET generation=? WHERE name=?',
+                              (local_gen, shard))
+            coord.execute("UPDATE batches SET state='committed' WHERE batch_id=?",
+                          (batch_id,))
+            coord.commit()
+        except BaseException:
+            for conn in connections.values():
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            if batch_id is not None:
+                try:
+                    coord.execute('BEGIN IMMEDIATE')
+                    coord.execute("UPDATE batches SET state='aborted' WHERE batch_id=?",
+                                  (batch_id,))
+                    coord.commit()
+                except sqlite3.Error:
+                    pass
+            raise
+        else:
+            for conn in connections.values():
+                conn.close()
+        finally:
+            coord.close()
+        return {shard: eviction.get(shard, 0) for shard in touched}
+
+    @staticmethod
+    def _check_shard_generation(coord, shard, conn):
+        """Refuse a swapped-in shard file whose history does not match."""
+        local = conn.execute(
+            "SELECT value FROM shard_local_meta WHERE key='generation'").fetchone()
+        coord_row = coord.execute(
+            'SELECT generation FROM shards WHERE name=?', (shard,)).fetchone()
+        if local is None or coord_row is None or local[0] != coord_row[0]:
+            raise ShardUnavailable(shard)
+
+    # ---------------------------------------------------------------- reads
+    def _open_range_store(self, shard):
+        if not os.path.isfile(self._shard_paths[shard]):
+            raise ShardUnavailable(shard)
+        return RangeStore(self._shard_paths[shard])
+
+    def query_shard(self, shard, start, stop):
+        """Query one shard through its own legacy cache, returning a ``Page``.
+
+        Windows with rows and empty windows are cached exactly like
+        :meth:`RangeStore.query`; only windows actually touched by a later
+        committed batch go cold. The global :meth:`query` path never touches
+        this cache.
+        """
+        _validate_shard_name(shard, frozenset(self._shards))
+        _validate_shard_range(start, stop)
+        self._reconcile_pending(allow_missing=True)
+        store = self._open_range_store(shard)
+        return store.query(start, stop)
+
+    def query(self, start, stop, *, after_first_read=None):
+        """Return one globally consistent committed view of every shard.
+
+        Rows are ``(key, rank, value)`` tuples ordered by ``(rank, key)`` with
+        full ``<shard>/<id>`` keys. Each shard is read under a plain snapshot
+        transaction (no write lock is held, so a concurrent ``apply`` can
+        finish), and per-shard commit generations pin all slices to one
+        committed state. A view invalidated by a concurrent commit is
+        reselected; sustained contention raises :class:`ShardReadBusy`.
+        """
+        if after_first_read is not None and not callable(after_first_read):
+            raise ValueError('after_first_read must be callable or None')
+        _validate_shard_range(start, stop)
+        self._reconcile_pending(allow_missing=True)
+        self._require_shard_files(self._shards)
+        # The user callback runs at most once per query even when the chosen
+        # view is invalidated and a fresh one has to be selected; later
+        # attempts simply pass the first-read point without calling again.
+        invoked = False
+
+        def one_shot(shard):
+            nonlocal invoked
+            if not invoked:
+                invoked = True
+                after_first_read(shard)
+
+        callback = one_shot if after_first_read is not None else None
+        attempts = 0
+        while True:
+            attempts += 1
+            if attempts > MAX_SHARD_RESELECTS + 1:
+                raise ShardReadBusy()
+            view = self._read_view(start, stop, callback)
+            if view is not None:
+                return view
+
+    def _read_view(self, start, stop, after_first_read):
+        with closing(self._connect_coord()) as coord:
+            coord_gens = dict(coord.execute('SELECT name,generation FROM shards'))
+        all_rows = []
+        callback_done = False
+        for shard in self._shards:
+            path = self._shard_paths[shard]
+            if not os.path.isfile(path):
+                raise ShardUnavailable(shard)
+            with closing(_shard_open(path)) as conn:
+                # A deferred read transaction takes no write lock, so a
+                # concurrent batch committing this same shard is not blocked.
+                conn.execute('BEGIN')
+                local = conn.execute(
+                    "SELECT value FROM shard_local_meta WHERE key='generation'").fetchone()
+                if local is None or local[0] != coord_gens[shard]:
+                    conn.rollback()
+                    return None
+                rows = conn.execute(
+                    'SELECT key,rank,value FROM records WHERE rank>=? AND rank<? '
+                    'ORDER BY rank,key', (start, stop)).fetchall()
+                conn.rollback()
+            all_rows.extend((key, rank, value) for key, rank, value in rows)
+            if not callback_done and after_first_read is not None:
+                # No transaction or lock survives past this point: the
+                # callback may wait for a cross-shard apply to finish.
+                after_first_read(shard)
+                callback_done = True
+        with closing(self._connect_coord()) as coord:
+            current = dict(coord.execute('SELECT name,generation FROM shards'))
+        if current != coord_gens:
+            # At least one shard committed between the two coordinator reads;
+            # the slices might never have coexisted, so reselect.
+            return None
+        all_rows.sort(key=lambda row: (row[1], row[0]))
+        return tuple(all_rows)
